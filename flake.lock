@@ -1,0 +1,49 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1717602782,
+        "narHash": "sha256-pL9jeus5QpX5R+9rsp3hhZ+uplVHscNJh8n8VpqscM0=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "e8057b67ebf307f01bdcc8fba94d94f75039d1f6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "quasar": {
+      "inputs": {
+        "nixpkgs": "nixpkgs"
+      },
+      "locked": {
+        "lastModified": 1718249736,
+        "narHash": "sha256-NwMzwVgSy8q4hOS9vg0mtimFZ+eBzfGQpg5jO3aZj6c=",
+        "owner": "queezle42",
+        "repo": "quasar",
+        "rev": "737afcdd9e4469a6f00616516044d1e56cabf1aa",
+        "type": "github"
+      },
+      "original": {
+        "owner": "queezle42",
+        "repo": "quasar",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": [
+          "quasar",
+          "nixpkgs"
+        ],
+        "quasar": "quasar"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
