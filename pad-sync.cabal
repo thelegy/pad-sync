@@ -59,6 +59,7 @@ library
     containers,
     http-client,
     http-client-tls,
+    nyan-interpolation,
     quasar,
     quasar-web,
     random,
