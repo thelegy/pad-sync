@@ -54,13 +54,16 @@ common shared-executable-properties
 library
   import: shared-properties
   build-depends:
+    aeson,
     base,
     bytestring,
     containers,
+    directory,
     http-client,
     http-client-tls,
     nyan-interpolation,
     quasar,
+    quasar-timer,
     quasar-web,
     random,
     regex-tdfa,
