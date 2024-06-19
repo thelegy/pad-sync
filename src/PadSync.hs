@@ -245,6 +245,8 @@ importJSON path = do
 data SyncState = SyncState {
   gitDir :: FilePath,
 
+  roots :: ObservableListVar Text,
+
   platformSpecs :: ObservableListVar PlatformSpec,
   platforms :: PlatformStorage,
 
@@ -268,21 +270,20 @@ prepareGitRepo = do
   git 30 ["switch", branch]
   git 30 ["reset", "--hard", "origin/" <> branch]
 
-  platformSpecs <- atomicallyC . ObservableList.newVar . fromMaybe [] =<< importJSON "platforms.json"
+  roots <- ObservableList.newVarIO . fromMaybe [] =<< importJSON "roots.json"
+  platformSpecs <- ObservableList.newVarIO . fromMaybe [] =<< importJSON "platforms.json"
 
   links <- newLinkStorageIO
 
   platforms <- quasarAtomicallyC $ liftQuasarSTMc $ newPlatformStorage links $ ObservableList.toObservableList platformSpecs
 
-  pure SyncState {gitDir, platformSpecs, platforms, links}
+  quasarAtomicallyC $ liftQuasarSTMc $ registerLinks links (ObservableList.toObservableList roots)
 
-handleGitRepo :: SyncState -> FilePath -> QuasarIO a
-handleGitRepo syncState gitDir = do
+  pure SyncState {gitDir, roots, platformSpecs, platforms, links}
+
+handleGitRepo :: SyncState -> QuasarIO a
+handleGitRepo syncState = do
   liftIO $ createDirectoryIfMissing True syncState.gitDir
-
-  -- load data
-  --traceShowIO =<< liftIO (listDirectory gitDir)
-
   forever do
     -- process writes
     () <- atomically do
@@ -291,23 +292,9 @@ handleGitRepo syncState gitDir = do
 
 main :: IO ()
 main = runQuasarAndExit do
-  root <- liftIO $ T.strip . T.pack <$> readFile "root.txt"
-
   syncState <- prepareGitRepo
 
-
-  --Just regex <- pure $ makeRegex "^foo$"
-  --void $ quasarAtomicallyC $ liftQuasarSTMc $ addPlatform syncState.platforms linkStorage "foobar" regex
-
-  handleGitAsync <- async (handleGitRepo syncState "/tmp/koma-pad-archiv")
-
-  -- liftIO $ print root
-
-  -- liftIO $ processEtherpad root
-
-  roots <- ObservableList.newVarIO [root]
-
-  quasarAtomicallyC $ liftQuasarSTMc $ registerLinks syncState.links (ObservableList.toObservableList roots)
+  handleGitAsync <- async (handleGitRepo syncState)
 
   let section name children = domElement "div" mempty (ObservableList.fromList [domElement "h2" mempty (ObservableList.fromList [textNode name]), domElement "ul" mempty children])
 
@@ -318,7 +305,7 @@ main = runQuasarAndExit do
           ( ObservableList.fromList
               [ section "Platforms" ((\x -> textElement "li" mempty (showO x)) <$> ObservableMap.values syncState.platforms),
                 section "Links" ((\x -> textElement "li" mempty (pure x.link)) <$> ObservableMap.values (ObservableMap.toObservableMap syncState.links)),
-                section "Roots" ((\x -> textElement "li" mempty (pure x)) <$> ObservableList.toObservableList roots)
+                section "Roots" ((\x -> textElement "li" mempty (pure x)) <$> ObservableList.toObservableList syncState.roots)
               ]
           )
 
