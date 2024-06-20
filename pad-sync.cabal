@@ -68,6 +68,7 @@ library
     random,
     regex-tdfa,
     text,
+    time,
     typed-process,
     warp,
   exposed-modules:

@@ -10,6 +10,9 @@ import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as T
+import Data.Text.IO qualified as T
+import Data.Time (UTCTime, zonedTimeToUTC)
+import Data.Time.Format.ISO8601 (iso8601ParseM)
 import GHC.Records (HasField (..))
 import Network.HTTP.Client as HTTP
 import Network.HTTP.Client.TLS as HTTP
@@ -21,13 +24,17 @@ import Quasar.Observable.List (ObservableList, ObservableListVar)
 import Quasar.Observable.List qualified as ObservableList
 import Quasar.Observable.Map (ObservableMap, ObservableMapVar)
 import Quasar.Observable.Map qualified as ObservableMap
+import Quasar.Observable.ObservableVar (ObservableVar)
+import Quasar.Observable.ObservableVar qualified as ObservableVar
 import Quasar.Prelude
 import Quasar.Timer (newDelay, TimerCancelled)
+import Quasar.Utils.TOnce
 import Quasar.Web
 import Quasar.Web.Server (toWaiApplication)
 import System.Directory (createDirectoryIfMissing, listDirectory, setCurrentDirectory, doesFileExist)
 import System.Exit (ExitCode (..))
 import System.IO qualified as IO
+import System.IO.Error (catchIOError, isDoesNotExistError)
 import System.Process.Typed qualified as P
 import Text.Interpolation.Nyan (int, rmode')
 import Text.Regex.TDFA qualified as Regex
@@ -52,6 +59,77 @@ instance FromJSON Regex where
 
 makeRegex :: Text -> Maybe Regex
 makeRegex regex = Regex regex <$> Regex.makeRegexM regex
+
+data PlatformProviders = PlatformEtherpad | PlatformHedgedoc
+
+
+class IsJob j where
+  type JobRequest j :: Type
+  type JobResponse j :: Type
+  fulfillJob :: proxy j -> JobRequest j -> QuasarIO (JobResponse j)
+
+type JobT :: Type -> Type
+data JobT j = IsJob j => JobT (TOnce (JobRequest j) (JobResponse j))
+
+performJobT :: forall j. IsJob j => JobT j -> QuasarIO ()
+performJobT job = do
+  let (JobT var) = job
+  readTOnceIO var >>= \case
+    Right _ -> traceIO "try to handle an already fulfilled job"
+    Left request -> do
+      response <- fulfillJob job request
+      atomically $ finalizeTOnce var response
+
+data Job = forall j. IsJob j => Job (JobT j)
+
+runJob :: forall (j :: Type) m. (MonadIO m, MonadAwait m, IsJob j) => TQueue Job -> JobRequest j -> m (JobResponse j)
+runJob queue request = do
+  var <- newTOnceIO @m @(JobRequest j) @(JobResponse j) request
+  atomicallyC $ writeTQueue queue $ Job (JobT var :: JobT j)
+  await var
+
+performJob :: Job -> QuasarIO ()
+performJob (Job job) = performJobT job
+
+
+data ImportPlatformJob
+instance IsJob ImportPlatformJob where
+  type JobRequest ImportPlatformJob = Text
+  type JobResponse ImportPlatformJob = Map Text (Text, UTCTime)
+  fulfillJob _ dir = do
+    logDebug [int||-> ImportPlatformJob (#{dir})|]
+    dirContent <- liftIO $ catchIOError
+      (listDirectory (T.unpack dir))
+      (\e -> if isDoesNotExistError e then pure mempty else throwIO e)
+    logInfo . show $ dirContent
+    Map.fromList . concat <$> forM dirContent \name -> do
+      let path = [int||#{dir}/#{name}|]
+      isFile <- liftIO $ doesFileExist path
+      if isFile
+        then do
+          modTime <- gitModTime path
+          content <- liftIO $ T.readFile path
+          pure [(T.pack path, (content, modTime))]
+        else pure []
+
+
+data Document = Document {
+  contentVar :: ObservableVar NoLoad '[] Text,
+  lastUpdateVar :: ObservableVar NoLoad '[] UTCTime
+}
+
+instance ObservableShow Document where
+  showO document = do
+    [int|m|
+      #{documentLastUpdate document}
+      #{documentContent document}
+    |]
+
+documentContent :: Document -> Observable NoLoad '[] Text
+documentContent document = toObservable document.contentVar
+
+documentLastUpdate :: Document -> Observable NoLoad '[] UTCTime
+documentLastUpdate document = toObservable document.lastUpdateVar
 
 data Link = Link
   { link :: Text,
@@ -124,8 +202,8 @@ type PlatformStorage = ObservableMap NoLoad '[] Text Platform
 
 deriving newtype instance ToObservableT NoLoad '[] (Map Text) Platform PlatformStorage
 
-newPlatformStorage :: LinkStorage -> ObservableList NoLoad '[] PlatformSpec -> QuasarSTMc NoRetry '[FailedToAttachResource] PlatformStorage
-newPlatformStorage linkStorage specs = go =<< ObservableMap.newVar mempty
+newPlatformStorage :: TQueue Job -> LinkStorage -> ObservableList NoLoad '[] PlatformSpec -> QuasarSTMc NoRetry '[FailedToAttachResource] PlatformStorage
+newPlatformStorage jobQueue linkStorage specs = go =<< ObservableMap.newVar mempty
   where
   go :: ObservableMapVar Text (Platform, Disposer) -> QuasarSTMc NoRetry '[FailedToAttachResource] PlatformStorage
   go var = do
@@ -137,7 +215,8 @@ newPlatformStorage linkStorage specs = go =<< ObservableMap.newVar mempty
       addPlatform quasar spec = do
         let links = ObservableMap.filterWithKey (\key _ -> regexMatches key spec.regex) (ObservableMap.toObservableMap linkStorage)
         disposer <- getDisposer <$> unmanagedAsyncSTM quasar.exceptionSink do
-          traceIO "test"
+          x <- runJob @ImportPlatformJob jobQueue spec.name
+          logInfo $ "job done: " -- <> show x
           pure () -- TODO
         tryAttachResource quasar.resourceManager disposer
         let platform = Platform {name=spec.name, regex=spec.regex, links}
@@ -218,6 +297,15 @@ git timeout args = do
       fail [int||git command exited with unclean exitCode: #{code} (#{args})|]
   pure (stdout, stderr)
 
+
+gitModTime :: FilePath -> QuasarIO UTCTime
+gitModTime path = do
+  (stdout, _) <- git 10 ["log", "-1", "--pretty=%cI", T.pack path]
+  case T.decodeUtf8' $ BSL.toStrict stdout of
+    Left e -> throwC e
+    Right str -> do
+      zonedTimeToUTC <$> iso8601ParseM (T.unpack $ T.strip str)
+
 processEtherpad :: Text -> IO ()
 processEtherpad url = do
   manager <- HTTP.newTlsManager
@@ -230,12 +318,6 @@ processEtherpad url = do
     Right x <- T.decodeUtf8' <$> HTTP.responseBody response
     putStrLn (T.unpack x)
 
-
--- newSyncState :: QuasarIO SyncState
--- newSyncState = do
---   writeRequests <- newTVarIO []
---   pure SyncState {writeRequests}
-
 importJSON :: FromJSON a => FilePath -> QuasarIO (Maybe a)
 importJSON path = do
   liftIO (doesFileExist path) >>= \case
@@ -245,14 +327,14 @@ importJSON path = do
 data SyncState = SyncState {
   gitDir :: FilePath,
 
+  jobQueue :: TQueue Job,
+
   roots :: ObservableListVar Text,
 
   platformSpecs :: ObservableListVar PlatformSpec,
   platforms :: PlatformStorage,
 
   links :: LinkStorage
-
-  --writeRequests :: TVar [()]
   }
 
 prepareGitRepo :: QuasarIO SyncState
@@ -270,28 +352,30 @@ prepareGitRepo = do
   git 30 ["switch", branch]
   git 30 ["reset", "--hard", "origin/" <> branch]
 
+  jobQueue <- newTQueueIO
+
   roots <- ObservableList.newVarIO . fromMaybe [] =<< importJSON "roots.json"
   platformSpecs <- ObservableList.newVarIO . fromMaybe [] =<< importJSON "platforms.json"
 
   links <- newLinkStorageIO
 
-  platforms <- quasarAtomicallyC $ liftQuasarSTMc $ newPlatformStorage links $ ObservableList.toObservableList platformSpecs
+  platforms <- quasarAtomicallyC $ liftQuasarSTMc $ newPlatformStorage jobQueue links $ ObservableList.toObservableList platformSpecs
 
   quasarAtomicallyC $ liftQuasarSTMc $ registerLinks links (ObservableList.toObservableList roots)
 
-  pure SyncState {gitDir, roots, platformSpecs, platforms, links}
+  pure SyncState {gitDir, jobQueue, roots, platformSpecs, platforms, links}
+
 
 handleGitRepo :: SyncState -> QuasarIO a
 handleGitRepo syncState = do
   liftIO $ createDirectoryIfMissing True syncState.gitDir
   forever do
-    -- process writes
-    () <- atomically do
-      retry
-    pure ()
+    job <- atomically $ readTQueue syncState.jobQueue
+    performJob job
 
 main :: IO ()
 main = runQuasarAndExit do
+  atomically $ writeTVar globalLogger.logLevel LogLevelDebug
   syncState <- prepareGitRepo
 
   handleGitAsync <- async (handleGitRepo syncState)
