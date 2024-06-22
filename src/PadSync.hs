@@ -20,12 +20,15 @@ import Network.Wai.Handler.Warp
 import Quasar
 import Quasar.Exceptions (FailedToAttachResource)
 import Quasar.Observable.Core
+import Quasar.Observable.Lift (liftObservableT)
 import Quasar.Observable.List (ObservableList, ObservableListVar)
 import Quasar.Observable.List qualified as ObservableList
 import Quasar.Observable.Map (ObservableMap, ObservableMapVar)
 import Quasar.Observable.Map qualified as ObservableMap
 import Quasar.Observable.ObservableVar (ObservableVar)
 import Quasar.Observable.ObservableVar qualified as ObservableVar
+import Quasar.Observable.Set (ObservableSet)
+import Quasar.Observable.Set qualified as ObservableSet
 import Quasar.Prelude
 import Quasar.Timer (newDelay, TimerCancelled)
 import Quasar.Utils.TOnce
@@ -40,8 +43,12 @@ import Text.Interpolation.Nyan (int, rmode')
 import Text.Regex.TDFA qualified as Regex
 import Text.Regex.TDFA.Text qualified as Regex
 
+
 class ObservableShow a where
   showO :: a -> Observable NoLoad '[] Text
+
+
+
 
 data Regex = Regex Text Regex.Regex
 
@@ -60,7 +67,12 @@ instance FromJSON Regex where
 makeRegex :: Text -> Maybe Regex
 makeRegex regex = Regex regex <$> Regex.makeRegexM regex
 
-data PlatformProviders = PlatformEtherpad | PlatformHedgedoc
+
+
+
+
+
+
 
 
 class IsJob j where
@@ -113,23 +125,10 @@ instance IsJob ImportPlatformJob where
         else pure []
 
 
-data Document = Document {
-  contentVar :: ObservableVar NoLoad '[] Text,
-  lastUpdateVar :: ObservableVar NoLoad '[] UTCTime
-}
 
-instance ObservableShow Document where
-  showO document = do
-    [int|m|
-      #{documentLastUpdate document}
-      #{documentContent document}
-    |]
 
-documentContent :: Document -> Observable NoLoad '[] Text
-documentContent document = toObservable document.contentVar
 
-documentLastUpdate :: Document -> Observable NoLoad '[] UTCTime
-documentLastUpdate document = toObservable document.lastUpdateVar
+
 
 data Link = Link
   { link :: Text,
@@ -152,7 +151,7 @@ toLinkKey link =
     Just suffix -> suffix
     Nothing -> fromMaybe link (T.stripPrefix "http://" link)
 
-registerLinks :: LinkStorage -> ObservableList.ObservableList NoLoad '[] Text -> QuasarSTMc NoRetry '[FailedToAttachResource] Disposer
+registerLinks :: LinkStorage -> ObservableList NoLoad '[] Text -> QuasarSTMc NoRetry '[FailedToAttachResource] Disposer
 registerLinks (LinkStorage linkStorage) links = do
   scope <- newResourceScope
   runQuasarSTMc @NoRetry @'[FailedToAttachResource] scope do
@@ -174,9 +173,91 @@ registerLinks (LinkStorage linkStorage) links = do
     remove :: () -> STMc NoRetry '[] ()
     remove = undefined
 
+
+
+
+
+
+type IsProvider :: Type -> Constraint
+class IsProvider p where
+  extractLinks :: p -> Text -> [Text]
+  providerName :: p -> Text
+
+
+data ProviderHedgedoc = ProviderHedgedoc
+instance IsProvider ProviderHedgedoc where
+  extractLinks ProviderHedgedoc _ = undefined
+  providerName ProviderHedgedoc = "hedgedoc"
+
+
+data ProviderEtherpad = ProviderEtherpad
+instance IsProvider ProviderEtherpad where
+  extractLinks ProviderEtherpad _ = undefined
+  providerName ProviderEtherpad = "etherpad"
+
+
+data Provider = forall p. IsProvider p => Provider p
+
+instance Show Provider where
+  show (Provider p) = T.unpack $ providerName p
+
+instance IsProvider Provider where
+  extractLinks (Provider p) = extractLinks p
+  providerName (Provider p) = providerName p
+
+instance ToJSON Provider where
+  toJSON (Provider p) = toJSON (providerName p)
+
+instance FromJSON Provider where
+  parseJSON "etherpad" = pure $ Provider ProviderEtherpad
+  parseJSON "hedgedoc" = pure $ Provider ProviderHedgedoc
+  parseJSON value = do
+    str :: Text <- parseJSON value
+    fail [int||Failed to parse unknown provider #{str}|]
+
+
+extractDocumentLinks :: Provider -> Document -> STMc NoRetry '[] (ObservableSet NoLoad '[] Text)
+extractDocumentLinks provider document = do
+  let links = extractLinks provider <$> documentContent document
+  let linkSet = ObservableSet.bindObservable links ObservableSet.fromList
+  ObservableSet.share $ convertReplaceToDelta linkSet
+  where
+    convertReplaceToDelta :: Ord v => ObservableSet l e v -> ObservableSet l e v
+    convertReplaceToDelta = ObservableSet.union mempty -- hack
+
+
+
+
+
+
+data Document = Document {
+  contentVar :: ObservableVar NoLoad '[] Text,
+  lastUpdateVar :: ObservableVar NoLoad '[] UTCTime
+}
+
+instance ObservableShow Document where
+  showO document = do
+    [int|m|
+      #{documentLastUpdate document}
+      #{documentContent document}
+    |]
+
+documentContent :: Document -> Observable NoLoad '[] Text
+documentContent document = toObservable document.contentVar
+
+documentLastUpdate :: Document -> Observable NoLoad '[] UTCTime
+documentLastUpdate document = toObservable document.lastUpdateVar
+
+
+
+
+
+
+
 data PlatformSpec = PlatformSpec {
   name :: Text,
-  regex :: Regex
+  regex :: Regex,
+  provider :: Provider
   } deriving stock (Generic, Show)
 
 instance ToJSON PlatformSpec
@@ -185,6 +266,7 @@ instance FromJSON PlatformSpec
 data Platform = Platform {
   name :: Text,
   regex :: Regex,
+  documents :: ObservableMap Load '[] Text Document,
   links :: ObservableMap NoLoad '[] Text Link
   }
 
@@ -213,13 +295,25 @@ newPlatformStorage jobQueue linkStorage specs = go =<< ObservableMap.newVar memp
     where
       addPlatform :: Quasar -> PlatformSpec -> STMc NoRetry '[] Text
       addPlatform quasar spec = do
-        let links = ObservableMap.filterWithKey (\key _ -> regexMatches key spec.regex) (ObservableMap.toObservableMap linkStorage)
+        let links =
+              ObservableMap.filterWithKey
+                (\key _ -> regexMatches key spec.regex)
+                (ObservableMap.toObservableMap linkStorage)
+        documentsPromise <- newPromise
+        let documents =
+              ObservableMap.bindObservable
+                (toObservable (toFuture documentsPromise))
+                (ObservableMap.ObservableMap . liftObservableT . toObservableT)
         disposer <- getDisposer <$> unmanagedAsyncSTM quasar.exceptionSink do
-          x <- runJob @ImportPlatformJob jobQueue spec.name
+          initialDocuments <- runJob @ImportPlatformJob jobQueue spec.name >>= mapM \(content, modTime) -> do
+            contentVar <- ObservableVar.newObservableVarIO content
+            lastUpdateVar <- ObservableVar.newObservableVarIO modTime
+            pure Document {contentVar, lastUpdateVar}
           logInfo $ "job done: " -- <> show x
+          fulfillPromiseIO documentsPromise =<< ObservableMap.newVarIO initialDocuments
           pure () -- TODO
         tryAttachResource quasar.resourceManager disposer
-        let platform = Platform {name=spec.name, regex=spec.regex, links}
+        let platform = Platform {name=spec.name, regex=spec.regex, documents, links}
         ObservableMap.insertVar var spec.name (platform, disposer)
         pure spec.name
       removePlatform :: Text -> STMc NoRetry '[] ()

@@ -1,6 +1,6 @@
 {
   inputs = {
-    quasar.url = "github:queezle42/quasar";
+    quasar.url = "github:queezle42/quasar/observable-set";
     nixpkgs.follows = "quasar/nixpkgs";
   };
 
