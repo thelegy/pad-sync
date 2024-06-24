@@ -7,6 +7,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BSL
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Set (Set)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as T
@@ -27,7 +28,7 @@ import Quasar.Observable.Map (ObservableMap, ObservableMapVar)
 import Quasar.Observable.Map qualified as ObservableMap
 import Quasar.Observable.ObservableVar (ObservableVar)
 import Quasar.Observable.ObservableVar qualified as ObservableVar
-import Quasar.Observable.Set (ObservableSet)
+import Quasar.Observable.Set (ObservableSet, ObservableSetVar)
 import Quasar.Observable.Set qualified as ObservableSet
 import Quasar.Prelude
 import Quasar.Timer (newDelay, TimerCancelled)
@@ -130,20 +131,23 @@ instance IsJob ImportPlatformJob where
 
 
 
-data Link = Link
-  { link :: Text,
-    refCount :: TVar Word64
+type Link = Text
+
+data LinkStorage = LinkStorage {
+  var :: ObservableMapVar Unique (ObservableSet NoLoad '[] Link),
+  links :: ObservableSet NoLoad '[] Link
   }
 
-instance Show Link where
-  show link = T.unpack link.link
-
-newtype LinkStorage = LinkStorage (ObservableMapVar Text Link)
-
-deriving newtype instance ToObservableT NoLoad '[] (Map Text) Link LinkStorage
+instance ToObservableT NoLoad '[] Set Link LinkStorage where
+  toObservableT e = toObservableT e.links
 
 newLinkStorageIO :: (MonadIO m) => m LinkStorage
-newLinkStorageIO = LinkStorage <$> ObservableMap.newVarIO mempty
+newLinkStorageIO = do
+  var <- ObservableMap.newVarIO mempty
+  let linkSets = evaluateObservable (ObservableMap.values (ObservableMap.toObservableMap var))
+  links <- atomicallyC $ ObservableSet.share $
+    ObservableSet.bindObservable linkSets (foldl (<>) mempty)
+  pure LinkStorage {var, links}
 
 toLinkKey :: Text -> Text
 toLinkKey link =
@@ -151,28 +155,11 @@ toLinkKey link =
     Just suffix -> suffix
     Nothing -> fromMaybe link (T.stripPrefix "http://" link)
 
-registerLinks :: LinkStorage -> ObservableList NoLoad '[] Text -> QuasarSTMc NoRetry '[FailedToAttachResource] Disposer
-registerLinks (LinkStorage linkStorage) links = do
-  scope <- newResourceScope
-  runQuasarSTMc @NoRetry @'[FailedToAttachResource] scope do
-    collectResource =<< liftSTMc (ObservableList.attachForEach (add scope) remove links)
-  pure $ getDisposer scope
-  where
-    add :: Quasar -> Text -> STMc NoRetry '[] ()
-    add quasar linkText = runQuasarSTMc @NoRetry @'[] quasar do
-      let linkKey = toLinkKey linkText
-      ObservableMap.readVar linkStorage >>= \x -> case Map.lookup linkKey x of
-        Just link -> modifyTVar link.refCount succ
-        Nothing -> do
-          refCount <- newTVar 1
-          ObservableMap.insertVar linkStorage linkKey Link {
-            link = linkText,
-            refCount
-          }
-      pure ()
-    remove :: () -> STMc NoRetry '[] ()
-    remove = undefined
-
+registerLinks :: LinkStorage -> ObservableSet NoLoad '[] Text -> QuasarSTMc NoRetry '[FailedToAttachResource] TDisposer
+registerLinks linkStorage linkSet = do
+  unique <- newUniqueSTM
+  ObservableMap.insertVar linkStorage.var unique linkSet
+  registerSimpleDisposeTransaction $ ObservableMap.deleteVar linkStorage.var unique
 
 
 
@@ -267,7 +254,7 @@ data Platform = Platform {
   name :: Text,
   regex :: Regex,
   documents :: ObservableMap Load '[] Text Document,
-  links :: ObservableMap NoLoad '[] Text Link
+  links :: ObservableSet NoLoad '[] Link
   }
 
 instance ObservableShow Platform where
@@ -277,7 +264,7 @@ instance ObservableShow Platform where
       :
       #{pure $ show $ regex}
       :
-      #{show <$> evaluateObservable (ObservableMap.values links)}
+      #{show <$> evaluateObservable (ObservableSet.asObservableList links)}
     |]
 
 type PlatformStorage = ObservableMap NoLoad '[] Text Platform
@@ -296,9 +283,7 @@ newPlatformStorage jobQueue linkStorage specs = go =<< ObservableMap.newVar memp
       addPlatform :: Quasar -> PlatformSpec -> STMc NoRetry '[] Text
       addPlatform quasar spec = do
         let links =
-              ObservableMap.filterWithKey
-                (\key _ -> regexMatches key spec.regex)
-                (ObservableMap.toObservableMap linkStorage)
+              ObservableSet.filter (flip regexMatches spec.regex) linkStorage.links
         documentsPromise <- newPromise
         let documents =
               ObservableMap.bindObservable
@@ -320,12 +305,11 @@ newPlatformStorage jobQueue linkStorage specs = go =<< ObservableMap.newVar memp
       removePlatform name = undefined
 
 -- | Links not handled by one of the platforms
-otherLinks :: PlatformStorage -> LinkStorage -> ObservableMap NoLoad '[] Text Link
+otherLinks :: PlatformStorage -> LinkStorage -> ObservableSet NoLoad '[] Link
 otherLinks platformsO linkStorage = do
-  ObservableMap.bindObservable (evaluateObservable platformsO) \platforms -> do
+  ObservableSet.bindObservable (evaluateObservable platformsO) \platforms -> do
     let platformRegexes = (\x -> x.regex) <$> toList platforms
-    let links = ObservableMap.toObservableMap linkStorage
-    ObservableMap.filterWithKey (\key _ -> not $ any (regexMatches key) platformRegexes) links
+    ObservableSet.filter (\link -> not $ any (regexMatches link) platformRegexes) linkStorage.links
 
 regexMatches :: Text -> Regex -> Bool
 regexMatches x (Regex _ regex) = either (const False) isJust (Regex.execute regex x)
@@ -423,7 +407,7 @@ data SyncState = SyncState {
 
   jobQueue :: TQueue Job,
 
-  roots :: ObservableListVar Text,
+  roots :: ObservableSetVar Text,
 
   platformSpecs :: ObservableListVar PlatformSpec,
   platforms :: PlatformStorage,
@@ -448,14 +432,14 @@ prepareGitRepo = do
 
   jobQueue <- newTQueueIO
 
-  roots <- ObservableList.newVarIO . fromMaybe [] =<< importJSON "roots.json"
+  roots <- ObservableSet.newVarIO . fromMaybe [] =<< importJSON "roots.json"
   platformSpecs <- ObservableList.newVarIO . fromMaybe [] =<< importJSON "platforms.json"
 
   links <- newLinkStorageIO
 
   platforms <- quasarAtomicallyC $ liftQuasarSTMc $ newPlatformStorage jobQueue links $ ObservableList.toObservableList platformSpecs
 
-  quasarAtomicallyC $ liftQuasarSTMc $ registerLinks links (ObservableList.toObservableList roots)
+  quasarAtomicallyC $ liftQuasarSTMc $ registerLinks links (ObservableSet.toObservableSet roots)
 
   pure SyncState {gitDir, jobQueue, roots, platformSpecs, platforms, links}
 
@@ -482,8 +466,8 @@ main = runQuasarAndExit do
           mempty
           ( ObservableList.fromList
               [ section "Platforms" ((\x -> textElement "li" mempty (showO x)) <$> ObservableMap.values syncState.platforms),
-                section "Links" ((\x -> textElement "li" mempty (pure x.link)) <$> ObservableMap.values (ObservableMap.toObservableMap syncState.links)),
-                section "Roots" ((\x -> textElement "li" mempty (pure x)) <$> ObservableList.toObservableList syncState.roots)
+                section "Links" ((\x -> textElement "li" mempty (pure x)) <$> ObservableSet.asObservableList syncState.links),
+                section "Roots" ((\x -> textElement "li" mempty (pure x)) <$> ObservableSet.asObservableList syncState.roots)
               ]
           )
 

@@ -21,11 +21,11 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1719011341,
-        "narHash": "sha256-nDRxgussZ9be9WBik79Giybh4KcsnJPa9op4rEgRyiU=",
+        "lastModified": 1719236991,
+        "narHash": "sha256-r6DoRQ5pS/4wYkbKvqUc6xkNYg6YW68FAnj97aKnJSs=",
         "owner": "queezle42",
         "repo": "quasar",
-        "rev": "c9cfa4073ec59847ddc81272c0ef3cb77bde4430",
+        "rev": "bdaa8282a9676d7870f268cf0a5364b4709de5b7",
         "type": "github"
       },
       "original": {
