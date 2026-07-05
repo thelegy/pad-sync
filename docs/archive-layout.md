@@ -1,0 +1,89 @@
+# Archive Layout
+
+This document defines the layout of the external archive repository managed by this project.
+
+The archive repo is the data store, not the application repo, so its root stays flat and human-browseable.
+
+## Top-Level Layout
+
+```text
+platforms.toml
+roots.toml
+<archive_root>/
+```
+
+### `platforms.toml`
+
+Describes how a pad backend is recognized and where its archived data lives in the repo.
+
+Example:
+
+```toml
+[[platforms]]
+name = "example-platform"
+kind = "etherpad"
+match = '^https?://example\.invalid/([^/]+)$'
+archive_root = "example-platform"
+```
+
+Fields:
+
+- `name`: stable platform identifier used by the crawler
+- `kind`: backend type, for example `etherpad`
+- `match`: URL regex used to detect documents belonging to this platform
+- `archive_root`: top-level directory name used in the archive repo
+
+### `roots.toml`
+
+Defines crawl entry points.
+
+Example:
+
+```toml
+[[roots]]
+url = "https://example.invalid/p/example-pad"
+platform = "example-platform"
+```
+
+Fields:
+
+- `url`: starting point for the crawl
+- `platform`: platform identifier from `platforms.toml`
+- `enabled`: optional boolean for temporarily disabling a root
+- `label`: optional human-readable name
+
+## Platform Directories
+
+Each platform gets one top-level directory named by `archive_root`.
+
+Example:
+
+```text
+example-platform/
+  example-pad.md
+  nested/
+    example-child-pad.md
+```
+
+If a platform has nested pad paths, mirror the path structure with directories.
+Use percent-encoding for path segments that are not safe or stable as raw filenames.
+
+## Pad Files
+
+Archived pads are stored as Markdown files.
+
+Recommended frontmatter:
+
+```md
+---
+source_url: "https://example.invalid/p/example-pad"
+title: "Example Pad"
+---
+
+# Pad content starts here
+```
+
+## Guidelines
+
+- Keep file names stable across refreshes.
+- Keep structure stable enough for machine writes, but simple enough to inspect by hand.
