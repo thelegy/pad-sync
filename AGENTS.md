@@ -1,5 +1,8 @@
 # Agent Instructions
 
+## Tooling
+- Much tooling is only available in the nix dev shell, e.g. use `nix develop -c cargo` to interface with cargo
+
 ## Before chaninging code
 - Respect the docs/vision.md
 
