@@ -55,6 +55,7 @@ library
   import: shared-properties
   build-depends:
     aeson,
+    array,
     base,
     bytestring,
     containers,

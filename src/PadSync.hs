@@ -3,11 +3,13 @@
 module PadSync (main) where
 
 import Data.Aeson (ToJSON(..), FromJSON(..), throwDecodeStrict)
+import Data.Array qualified as Array
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BSL
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Set (Set)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as T
@@ -19,11 +21,12 @@ import Network.HTTP.Client as HTTP
 import Network.HTTP.Client.TLS as HTTP
 import Network.Wai.Handler.Warp
 import Quasar
-import Quasar.Exceptions (FailedToAttachResource)
+import Quasar.Exceptions (FailedToAttachResource, ExceptionSink)
 import Quasar.Observable.Core
-import Quasar.Observable.Lift (liftObservableT)
+import Quasar.Observable.Lift (liftObservableT, liftObservable)
 import Quasar.Observable.List (ObservableList, ObservableListVar)
 import Quasar.Observable.List qualified as ObservableList
+import Quasar.Observable.Loading (stripLoading, StripLoading(..))
 import Quasar.Observable.Map (ObservableMap, ObservableMapVar)
 import Quasar.Observable.Map qualified as ObservableMap
 import Quasar.Observable.ObservableVar (ObservableVar)
@@ -41,12 +44,84 @@ import System.IO qualified as IO
 import System.IO.Error (catchIOError, isDoesNotExistError)
 import System.Process.Typed qualified as P
 import Text.Interpolation.Nyan (int, rmode')
+import Text.Regex.TDFA hiding (Regex, makeRegex, makeRegexM)
 import Text.Regex.TDFA qualified as Regex
-import Text.Regex.TDFA.Text qualified as Regex
+import Quasar.Observable.Subject (newLoadingSubject, Subject, changeSubject)
+import Quasar.Utils.Fix (mfixTVar)
 
 
 class ObservableShow a where
   showO :: a -> Observable NoLoad '[] Text
+
+
+type DecoupleObservableState e c v = (PendingChange Load (ObservableResult e c) v, LastChange Load)
+decoupleObservableT ::
+  forall e r xs c v.
+  (
+    FailedToAttachResource :< xs,
+    ObservableContainer c v,
+    ContainerConstraint Load e c v (Subject Load e c v)
+  ) =>
+  ObservableT Load e c v ->
+  QuasarSTMc r xs (ObservableT Load e c v)
+decoupleObservableT x = do
+  subject <- newLoadingSubject
+  mfixTVar \var -> do
+    asyncSTM_ (thread subject var)
+    (disposer, initialState) <- liftSTMc $ attachObserver# x (handler subject var)
+    collectResource disposer
+    pure (toObservableT subject, (initialPendingChange initialState, LastChangeLoadingCleared))
+  where
+  sendPending ::
+    MonadSTMc NoRetry '[] m =>
+    Subject Load e c v ->
+    TVar (DecoupleObservableState e c v) ->
+    DecoupleObservableState e c v ->
+    m Bool
+  sendPending subject var (pendingChange, lastChange) = do
+    case changeFromPending Live pendingChange lastChange of
+      Nothing -> pure False
+      Just (change, newPendingChange, newLastChange) -> do
+        writeTVar var (newPendingChange, newLastChange)
+        changeSubject subject change
+        pure True
+  thread ::
+    Subject Load e c v ->
+    TVar (DecoupleObservableState e c v) ->
+    QuasarIO ()
+  thread subject var = forever $ atomically do
+    (pendingChange, lastChange) <- readTVar var
+    unlessM (sendPending subject var (pendingChange, lastChange)) retry
+  handler ::
+    Subject Load e c v ->
+    TVar (DecoupleObservableState e c v) ->
+    ObservableChange Load (ObservableResult e c) v ->
+    STMc NoRetry '[] ()
+  handler subject var change@ObservableChangeLoadingClear = do
+    (pendingChange, lastChange) <- readTVar var
+    void $ sendPending subject var (updatePendingChange change pendingChange, lastChange)
+  handler subject var change@ObservableChangeLoadingUnchanged = do
+    (pendingChange, lastChange) <- readTVar var
+    void $ sendPending subject var (updatePendingChange change pendingChange, lastChange)
+  handler subject var incomingChange = do
+    queueLogInfo "whoops"
+    (pendingChange, lastChange) <- readTVar var
+    void $ sendPending subject var (updatePendingChange ObservableChangeLoadingUnchanged pendingChange, lastChange)
+    (pendingChange2, lastChange2) <- readTVar var
+    writeTVar var (updatePendingChange incomingChange pendingChange2, lastChange2)
+
+
+
+decoupleObservableSet ::
+  forall l e r xs v.
+  (
+    FailedToAttachResource :< xs,
+    Ord v
+  ) =>
+  ObservableSet l e v ->
+  QuasarSTMc r xs (ObservableSet Load e v)
+decoupleObservableSet x = ObservableSet.toObservableSet <$> decoupleObservableT (liftObservableT (toObservableT x))
+
 
 
 
@@ -68,6 +143,13 @@ instance FromJSON Regex where
 makeRegex :: Text -> Maybe Regex
 makeRegex regex = Regex regex <$> Regex.makeRegexM regex
 
+instance RegexLike Regex Text where
+  matchAll (Regex _ regex) = matchAll regex
+  matchOnce (Regex _ regex) = matchOnce regex
+  matchTest (Regex _ regex) = matchTest regex
+  matchCount (Regex _ regex) = matchCount regex
+  matchOnceText (Regex _ regex) = matchOnceText regex
+  matchAllText (Regex _ regex) = matchAllText regex
 
 
 
@@ -134,19 +216,26 @@ instance IsJob ImportPlatformJob where
 type Link = Text
 
 data LinkStorage = LinkStorage {
-  var :: ObservableMapVar Unique (ObservableSet NoLoad '[] Link),
-  links :: ObservableSet NoLoad '[] Link
+  var :: ObservableMapVar Unique (ObservableSet Load '[] Link),
+  links :: ObservableSet Load '[] Link
   }
 
-instance ToObservableT NoLoad '[] Set Link LinkStorage where
+instance ToObservableT Load '[] Set Link LinkStorage where
   toObservableT e = toObservableT e.links
 
-newLinkStorageIO :: (MonadIO m) => m LinkStorage
+newLinkStorageIO :: QuasarIO LinkStorage
 newLinkStorageIO = do
   var <- ObservableMap.newVarIO mempty
   let linkSets = evaluateObservable (ObservableMap.values (ObservableMap.toObservableMap var))
-  links <- atomicallyC $ ObservableSet.share $
-    ObservableSet.bindObservable linkSets (foldl (<>) mempty)
+  links <- quasarAtomicallyC do
+    let a = --ObservableSet.skipUpdateIfEqual $ (<> mempty) $
+          ObservableSet.bindObservable (liftObservable linkSets) (foldl (<>) mempty)
+    liftSTMc $ ObservableSet.attachForEach
+      (\x -> x <$ queueLogDebug [int||Add Link: #{x}|])
+      (\x -> queueLogDebug [int||Remove Link #{x}|])
+      a
+    x <- decoupleObservableSet a
+    ObservableSet.share x
   pure LinkStorage {var, links}
 
 toLinkKey :: Text -> Text
@@ -155,19 +244,29 @@ toLinkKey link =
     Just suffix -> suffix
     Nothing -> fromMaybe link (T.stripPrefix "http://" link)
 
-registerLinks :: LinkStorage -> ObservableSet NoLoad '[] Text -> QuasarSTMc NoRetry '[FailedToAttachResource] TDisposer
-registerLinks linkStorage linkSet = do
+registerLinks :: MonadSTMc NoRetry '[] m => Quasar -> LinkStorage -> ObservableSet Load '[] Text -> m TDisposer
+registerLinks quasar linkStorage linkSet = do
   unique <- newUniqueSTM
   ObservableMap.insertVar linkStorage.var unique linkSet
-  registerSimpleDisposeTransaction $ ObservableMap.deleteVar linkStorage.var unique
+  disposer <- newTDisposer $ ObservableMap.deleteVar linkStorage.var unique
+  tryAttachResource quasar.resourceManager disposer
+  pure disposer
 
 
+extractLinksFromRegex :: Regex.Regex -> Text -> [Text]
+extractLinksFromRegex regex = Regex.getAllTextMatches . Regex.match regex
+
+addProtocol :: Text -> Text
+addProtocol x
+ | T.isPrefixOf "https://" x = x
+ | T.isPrefixOf "http://" x = x
+ | otherwise = [int|t|https://#{x}|]
 
 
 
 type IsProvider :: Type -> Constraint
 class IsProvider p where
-  extractLinks :: p -> Text -> [Text]
+  extractLinks :: p -> Text -> [Link]
   providerName :: p -> Text
 
 
@@ -179,7 +278,8 @@ instance IsProvider ProviderHedgedoc where
 
 data ProviderEtherpad = ProviderEtherpad
 instance IsProvider ProviderEtherpad where
-  extractLinks ProviderEtherpad _ = undefined
+  extractLinks ProviderEtherpad = fmap addProtocol . extractLinksFromRegex (Regex.makeRegex
+    [int|t|(www\\.|https?://)[^[:space:]]+|])
   providerName ProviderEtherpad = "etherpad"
 
 
@@ -203,14 +303,31 @@ instance FromJSON Provider where
     fail [int||Failed to parse unknown provider #{str}|]
 
 
-extractDocumentLinks :: Provider -> Document -> STMc NoRetry '[] (ObservableSet NoLoad '[] Text)
-extractDocumentLinks provider document = do
-  let links = extractLinks provider <$> documentContent document
-  let linkSet = ObservableSet.bindObservable links ObservableSet.fromList
-  ObservableSet.share $ convertReplaceToDelta linkSet
+
+extractDocumentsLinks :: Provider -> ObservableList Load '[] Document -> STMc NoRetry '[] (ObservableSet Load '[] Link)
+extractDocumentsLinks provider documents = do
+  queueLogDebug "Foo"
+  void $ ObservableList.attachForEach
+    (\x -> do
+      (Identity y) <- readObservableT x.contentVar
+      queueLogDebug [int||Foo Add: #{y}|]
+      pure x
+    )
+    (\x -> do
+      (Identity y) <- readObservableT x.contentVar
+      queueLogDebug [int||Foo Remove: #{y}|]
+    )
+    documents
+  ObservableSet.share $ ObservableSet.bindObservable
+    (evaluateObservable documents)
+    (foldl (<>) mempty . fmap extractDocumentLinks)
   where
-    convertReplaceToDelta :: Ord v => ObservableSet l e v -> ObservableSet l e v
-    convertReplaceToDelta = ObservableSet.union mempty -- hack
+  extractDocumentLinks :: Document -> ObservableSet Load '[] Link
+  extractDocumentLinks document =
+    ObservableSet.lift $ ObservableSet.skipUpdateIfEqual (linkSet <> mempty)
+    where
+    links = extractLinks provider <$> documentContent document
+    linkSet = ObservableSet.bindObservable links ObservableSet.fromList
 
 
 
@@ -254,7 +371,7 @@ data Platform = Platform {
   name :: Text,
   regex :: Regex,
   documents :: ObservableMap Load '[] Text Document,
-  links :: ObservableSet NoLoad '[] Link
+  links :: ObservableSet Load '[] Link
   }
 
 instance ObservableShow Platform where
@@ -264,8 +381,10 @@ instance ObservableShow Platform where
       :
       #{pure $ show $ regex}
       :
-      #{show <$> evaluateObservable (ObservableSet.asObservableList links)}
+      #{stripLoading 0 (ObservableSet.count links)}
     |]
+    --  :
+    --  #{show <$> stripLoading ["LOADING"] (evaluateObservable (ObservableSet.asObservableList links))}
 
 type PlatformStorage = ObservableMap NoLoad '[] Text Platform
 
@@ -282,13 +401,13 @@ newPlatformStorage jobQueue linkStorage specs = go =<< ObservableMap.newVar memp
     where
       addPlatform :: Quasar -> PlatformSpec -> STMc NoRetry '[] Text
       addPlatform quasar spec = do
-        let links =
-              ObservableSet.filter (flip regexMatches spec.regex) linkStorage.links
+        let activeDocuments =
+              ObservableSet.mapMaybe (fmap ((<> ".md") . T.intercalate "-" . fmap fst . drop 1 . Array.elems . \(_, x, _) -> x) . matchOnceText spec.regex) linkStorage.links
         documentsPromise <- newPromise
         let documents =
               ObservableMap.bindObservable
-                (toObservable (toFuture documentsPromise))
-                (ObservableMap.ObservableMap . liftObservableT . toObservableT)
+                (toObservable documentsPromise)
+                (ObservableMap.liftObservableMap . ObservableMap.toObservableMap)
         disposer <- getDisposer <$> unmanagedAsyncSTM quasar.exceptionSink do
           initialDocuments <- runJob @ImportPlatformJob jobQueue spec.name >>= mapM \(content, modTime) -> do
             contentVar <- ObservableVar.newObservableVarIO content
@@ -298,6 +417,12 @@ newPlatformStorage jobQueue linkStorage specs = go =<< ObservableMap.newVar memp
           fulfillPromiseIO documentsPromise =<< ObservableMap.newVarIO initialDocuments
           pure () -- TODO
         tryAttachResource quasar.resourceManager disposer
+        links <- extractDocumentsLinks spec.provider (ObservableMap.values (ObservableMap.bindObservable (evaluateObservable activeDocuments) \x -> ObservableMap.filterWithKey (\k _ -> Set.member k x) documents))
+        ObservableSet.attachForEach
+          (\x -> x <$ queueLogDebug [int||Platform Add Link: #{x}|])
+          (\x -> queueLogDebug [int||Platform Remove Link #{x}|])
+          links
+        void $ registerLinks quasar linkStorage links
         let platform = Platform {name=spec.name, regex=spec.regex, documents, links}
         ObservableMap.insertVar var spec.name (platform, disposer)
         pure spec.name
@@ -305,14 +430,11 @@ newPlatformStorage jobQueue linkStorage specs = go =<< ObservableMap.newVar memp
       removePlatform name = undefined
 
 -- | Links not handled by one of the platforms
-otherLinks :: PlatformStorage -> LinkStorage -> ObservableSet NoLoad '[] Link
+otherLinks :: PlatformStorage -> LinkStorage -> ObservableSet Load '[] Link
 otherLinks platformsO linkStorage = do
-  ObservableSet.bindObservable (evaluateObservable platformsO) \platforms -> do
+  ObservableSet.bindObservable (liftObservable $ evaluateObservable platformsO) \platforms -> do
     let platformRegexes = (\x -> x.regex) <$> toList platforms
-    ObservableSet.filter (\link -> not $ any (regexMatches link) platformRegexes) linkStorage.links
-
-regexMatches :: Text -> Regex -> Bool
-regexMatches x (Regex _ regex) = either (const False) isJust (Regex.execute regex x)
+    ObservableSet.filter (\link -> not $ any (`matchTest` link) platformRegexes) linkStorage.links
 
 newtype Process = Process (Async (ExitCode, BSL.ByteString, BSL.ByteString))
 
@@ -437,9 +559,12 @@ prepareGitRepo = do
 
   links <- newLinkStorageIO
 
-  platforms <- quasarAtomicallyC $ liftQuasarSTMc $ newPlatformStorage jobQueue links $ ObservableList.toObservableList platformSpecs
+  quasar <- askQuasar
 
-  quasarAtomicallyC $ liftQuasarSTMc $ registerLinks links (ObservableSet.toObservableSet roots)
+  atomicallyC $ registerLinks quasar links (ObservableSet.lift $ ObservableSet.toObservableSet roots)
+
+  --platforms <- pure mempty
+  platforms <- quasarAtomicallyC $ liftQuasarSTMc $ newPlatformStorage jobQueue links $ ObservableList.toObservableList platformSpecs
 
   pure SyncState {gitDir, jobQueue, roots, platformSpecs, platforms, links}
 
@@ -466,8 +591,8 @@ main = runQuasarAndExit do
           mempty
           ( ObservableList.fromList
               [ section "Platforms" ((\x -> textElement "li" mempty (showO x)) <$> ObservableMap.values syncState.platforms),
-                section "Links" ((\x -> textElement "li" mempty (pure x)) <$> ObservableSet.asObservableList syncState.links),
-                section "Roots" ((\x -> textElement "li" mempty (pure x)) <$> ObservableSet.asObservableList syncState.roots)
+                section "Links" ((\x -> textElement "li" mempty (pure x)) <$> (ObservableList.toObservableList . ObservableList.stripLoading ["LOADING"] . ObservableSet.toObservableList $ syncState.links)),
+                section "Roots" ((\x -> textElement "li" mempty (pure x)) <$> ObservableSet.toObservableList syncState.roots)
               ]
           )
 
@@ -480,4 +605,4 @@ main = runQuasarAndExit do
     port = 9013
     settings =
       setBeforeMainLoop (IO.hPutStrLn IO.stderr ("Listening on port " <> show port))
-        $ setPort port defaultSettings
+        $ setTimeout 300 $ setPort port defaultSettings
