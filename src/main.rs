@@ -1,4 +1,4 @@
 #[tokio::main]
-async fn main() {
-    println!("Hello World")
+async fn main() -> anyhow::Result<()> {
+    pad_sync::run().await
 }
