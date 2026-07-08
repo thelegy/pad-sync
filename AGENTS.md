@@ -8,6 +8,7 @@
 
 ## After chaninging code
 - Update docs if behavior or structure changed
+- You can *only* run the program by calling `./test-helper`
 
 ## Rules
 - Prefer small, reviewable changes
