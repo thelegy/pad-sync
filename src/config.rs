@@ -155,7 +155,7 @@ mod tests {
             r#"
 [[platforms]]
 name = "example"
-kind = "markdown"
+kind = "etherpad"
 match = '^https?://example\.invalid/.*$'
 archive_root = "example"
 "#,

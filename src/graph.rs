@@ -484,7 +484,7 @@ mod tests {
             platforms: vec![PlatformRuntime {
                 config: PlatformConfig {
                     name: "example".to_string(),
-                    kind: "markdown".to_string(),
+                    kind: "etherpad".to_string(),
                     match_pattern: r"^https?://example\.invalid/.*$".to_string(),
                     archive_root: "example".to_string(),
                     poll_interval_secs: 10,
