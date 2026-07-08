@@ -12,6 +12,7 @@ A server that crawls different pads, builds a graph of known pads and archives t
 - Failure to retrieve a known document is treated as no-change
 - Failure to retrieve a new document does not cause a git update
 - A document that is no longer reachable in the graph will be deleted from the git
+- Every markdown mutation is committed and pushed immediately by the git writer
 - Constantly tries to update documents according to backoff, without spamming
 - Smart scheduling for document update checks: Documents, that have been stable for a long time do not need to be checked that often
 - Build Graph using links in documents

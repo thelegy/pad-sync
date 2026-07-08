@@ -1,9 +1,12 @@
 use crate::graph::DocumentNode;
 use anyhow::{Context, Result};
+use log::info;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::process::Output;
 use tokio::fs;
+use tokio::process::Command;
 use url::Url;
 use walkdir::WalkDir;
 
@@ -46,12 +49,13 @@ impl ArchiveRepo {
     }
 
     pub async fn write_document(&self, node: &DocumentNode) -> Result<()> {
+        let relative_path = node.archive_path.clone();
         let body = node
             .markdown
             .as_ref()
             .context("missing markdown body for document write")?;
         let rendered = render_document(node.title.as_deref(), &node.url, body);
-        let path = self.root.join(&node.archive_path);
+        let path = self.root.join(&relative_path);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .await
@@ -60,14 +64,24 @@ impl ArchiveRepo {
         fs::write(&path, rendered)
             .await
             .with_context(|| format!("failed to write {}", path.display()))
+            ?;
+        self.commit_and_push(&relative_path, format!("archive update: {}", node.url))
+            .await
     }
 
     pub async fn delete_document(&self, path: &str) -> Result<()> {
-        let path = self.root.join(path);
-        match fs::remove_file(&path).await {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err).with_context(|| format!("failed to delete {}", path.display())),
+        let relative_path = path.to_string();
+        let path = self.root.join(&relative_path);
+        let deleted = match fs::remove_file(&path).await {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err).with_context(|| format!("failed to delete {}", path.display())),
+        };
+        if deleted {
+            self.commit_and_push(&relative_path, format!("archive delete: {}", relative_path))
+                .await
+        } else {
+            Ok(())
         }
     }
 
@@ -76,6 +90,163 @@ impl ArchiveRepo {
             .await
             .with_context(|| format!("failed to read {}", path.display()))?;
         Ok(parse_document(&raw))
+    }
+
+    async fn commit_and_push(&self, relative_path: &str, message: String) -> Result<()> {
+        self.ensure_up_to_date().await?;
+        self.run_git_ok(["add", "-A", "--", relative_path])
+            .await?;
+
+        let diff = self.run_git(["diff", "--cached", "--quiet", "--", relative_path]).await?;
+        match diff.status.code() {
+            Some(0) => return Ok(()),
+            Some(1) => {}
+            _ => return Err(git_error("git diff --cached --quiet", diff)),
+        }
+
+        self.run_git_ok(["-c", "commit.gpgsign=false", "commit", "--quiet", "-m", &message])
+            .await?;
+        self.run_git_ok(["push", "--quiet"])
+            .await?;
+        info!("committed and pushed {}", relative_path);
+        Ok(())
+    }
+
+    async fn ensure_up_to_date(&self) -> Result<()> {
+        self.run_git_ok(["fetch", "--quiet"]).await?;
+        let merge = self.run_git(["merge", "--ff-only", "--quiet", "@{u}"]).await?;
+        if merge.status.success() {
+            Ok(())
+        } else {
+            Err(git_error("git merge --ff-only --quiet @{u}", merge))
+        }
+    }
+
+    async fn run_git<const N: usize>(&self, args: [&str; N]) -> Result<Output> {
+        Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(args)
+            .output()
+            .await
+            .with_context(|| format!("failed to run git in {}", self.root.display()))
+    }
+
+    async fn run_git_ok<const N: usize>(&self, args: [&str; N]) -> Result<()> {
+        let output = self.run_git(args).await?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(git_error("git command", output))
+        }
+    }
+}
+
+fn git_error(command: &str, output: Output) -> anyhow::Error {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    anyhow::anyhow!("{} failed: {}", command, stderr.trim())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::DocumentNode;
+    use std::path::PathBuf;
+    use std::process::Command as StdCommand;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use url::Url;
+
+    fn unique_dir(name: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        std::env::temp_dir().join(format!("pad-sync-{}-{}-{}", name, std::process::id(), stamp))
+    }
+
+    fn git(cwd: &Path, args: &[&str]) {
+        let status = StdCommand::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .status()
+            .expect("git command");
+        assert!(status.success(), "git {:?} failed", args);
+    }
+
+    fn commit_count(repo: &Path, branch: &str) -> usize {
+        let output = StdCommand::new("git")
+            .current_dir(repo)
+            .args(["rev-list", "--count", branch])
+            .output()
+            .expect("git rev-list");
+        assert!(output.status.success(), "git rev-list failed");
+        String::from_utf8(output.stdout)
+            .expect("utf8")
+            .trim()
+            .parse()
+            .expect("count")
+    }
+
+    fn sample_node(markdown: &str) -> DocumentNode {
+        DocumentNode {
+            url: Url::parse("https://example.invalid/pad").unwrap(),
+            platform: "etherpad".to_string(),
+            archive_path: "pads/pad.md".to_string(),
+            title: Some("Pad".to_string()),
+            markdown: Some(markdown.to_string()),
+            links: Vec::new(),
+            is_root: false,
+            last_attempt_unix: None,
+            last_success_unix: None,
+            consecutive_successes: 0,
+            consecutive_failures: 0,
+            next_check_unix: 0,
+            poll_interval_secs: 0,
+            domain_gap_secs: 0,
+            max_backoff_secs: 0,
+        }
+    }
+
+    fn setup_repo() -> (PathBuf, PathBuf) {
+        let remote = unique_dir("remote");
+        let repo = unique_dir("repo");
+        std::fs::create_dir_all(&remote).expect("remote dir");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        git(&remote, &["init", "--bare"]);
+        git(&repo, &["init"]);
+        git(&repo, &["config", "user.name", "pad-sync"]);
+        git(&repo, &["config", "user.email", "pad-sync@example.invalid"]);
+        std::fs::write(repo.join(".gitignore"), "\n").expect("gitignore");
+        git(&repo, &["add", ".gitignore"]);
+        git(&repo, &["-c", "commit.gpgsign=false", "commit", "-m", "initial"]);
+        git(&repo, &["branch", "-M", "main"]);
+        git(&repo, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        git(&repo, &["push", "-u", "origin", "main"]);
+        (repo, remote)
+    }
+
+    #[tokio::test]
+    async fn write_document_commits_and_pushes_each_change() {
+        let (repo, remote) = setup_repo();
+        let archive = ArchiveRepo::new(&repo);
+
+        archive.write_document(&sample_node("# Pad\n\nFirst\n")).await.unwrap();
+        assert_eq!(commit_count(&remote, "main"), 2);
+
+        archive.write_document(&sample_node("# Pad\n\nSecond\n")).await.unwrap();
+        assert_eq!(commit_count(&remote, "main"), 3);
+    }
+
+    #[tokio::test]
+    async fn delete_document_commits_and_pushes_removals() {
+        let (repo, remote) = setup_repo();
+        let archive = ArchiveRepo::new(&repo);
+
+        archive.write_document(&sample_node("# Pad\n\nFirst\n")).await.unwrap();
+        assert_eq!(commit_count(&remote, "main"), 2);
+
+        archive.delete_document("pads/pad.md").await.unwrap();
+        assert_eq!(commit_count(&remote, "main"), 3);
     }
 }
 

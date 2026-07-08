@@ -17,7 +17,7 @@
 1. The coordinator asks the scheduler for the next work items and places them on a bounded async job queue.
 2. Workers pull jobs from that queue, call the relevant backend adapter, and push results onto a bounded result queue.
 3. The coordinator consumes results, updates the graph, derives follow-up work, and forwards file mutations to the git writer.
-4. The git writer processes those mutations serially and keeps the archive repo as the source of truth.
+4. The git writer processes those mutations serially, committing and pushing each markdown change, and keeps the archive repo as the source of truth.
 5. On restart, bootstrap reloads the archive repo and reconstructs runtime state from git.
 
 This is not a general event bus. Most coordination is plain async function calls inside the coordinator, with queues only where work must fan out or be serialized.

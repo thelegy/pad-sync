@@ -6,4 +6,4 @@ cargo build
 
 cd archive
 
-exec wrap -n -r $PWD/../target/ bash -c 'RUST_LOG=debug ../target/debug/pad-sync serve'
+exec wrap -n -r /etc/passwd -r $HOME/.ssh -r $HOME/.config/git -w $SSH_AUTH_SOCK -e SSH_AUTH_SOCK -r $PWD/../target/ bash -c 'RUST_LOG=debug ../target/debug/pad-sync serve'
