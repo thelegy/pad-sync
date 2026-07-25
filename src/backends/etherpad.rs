@@ -96,7 +96,9 @@ fn title_from_markdown(markdown: &str) -> Option<String> {
 
 fn extract_links(markdown: &str, base: &Url) -> Vec<Url> {
     static LINK_RE: OnceLock<Regex> = OnceLock::new();
+    static URL_RE: OnceLock<Regex> = OnceLock::new();
     let link_regex = LINK_RE.get_or_init(|| Regex::new(r"\[[^\]]+\]\(([^\)\s]+)\)").unwrap());
+    let url_regex = URL_RE.get_or_init(|| Regex::new(r#"(?i)\bhttps?://[^\s<>()\[\]{}"']+"#).unwrap());
     let mut links = Vec::new();
     for captures in link_regex.captures_iter(markdown) {
         if let Some(raw) = captures.get(1) {
@@ -104,6 +106,12 @@ fn extract_links(markdown: &str, base: &Url) -> Vec<Url> {
             if let Ok(link) = base.join(raw) {
                 links.push(link);
             }
+        }
+    }
+    for raw in url_regex.find_iter(markdown).map(|m| m.as_str()) {
+        let raw = raw.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        if let Ok(link) = base.join(raw) {
+            links.push(link);
         }
     }
     links.sort();
@@ -157,7 +165,10 @@ mod tests {
             let n = socket.read(&mut request).await.unwrap();
             let request = String::from_utf8_lossy(&request[..n]);
             assert!(request.starts_with("GET /pad/export/etherpad HTTP/1.1"));
-            let body = r##"{"pad:pad":{"atext":{"text":"# Pad Title\n\nHello [child](/child)\n\n[abs](https://example.invalid/abs)\n"}}}"##;
+            let body = format!(
+                r##"{{"pad:pad":{{"atext":{{"text":"# Pad Title\n\nHello http://{addr}/child\n\nhttps://example.invalid/abs\n"}}}}}}"##,
+                addr = addr
+            );
             let response = concat!("HTTP/1.1 200 OK\r\n", "Content-Type: text/plain; charset=utf-8\r\n", "Connection: close\r\n");
             let response = format!("{}Content-Length: {}\r\n\r\n{}", response, body.len(), body);
             socket.write_all(response.as_bytes()).await.unwrap();
@@ -168,7 +179,12 @@ mod tests {
         let snapshot = backend.fetch(&platform(), &url).await.unwrap();
 
         assert_eq!(snapshot.title.as_deref(), Some("Pad Title"));
-        assert_eq!(snapshot.markdown, "# Pad Title\n\nHello [child](/child)\n\n[abs](https://example.invalid/abs)\n");
+        assert_eq!(
+            snapshot.markdown,
+            format!(
+                "# Pad Title\n\nHello http://{addr}/child\n\nhttps://example.invalid/abs\n"
+            )
+        );
         assert_eq!(snapshot.links.len(), 2);
         assert!(
             snapshot
