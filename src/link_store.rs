@@ -1,6 +1,6 @@
 use anyhow::{Result, anyhow};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use url::Url;
 
 #[derive(Debug, Clone, Default)]
@@ -11,20 +11,52 @@ pub struct LinkState {
 #[derive(Debug)]
 pub struct Link {
     pub url: Url,
-    pub state: Mutex<LinkState>,
+    state: Mutex<LinkState>,
+    store: Weak<LinkStoreInner>,
 }
 
 impl Link {
-    fn new(url: Url) -> Self {
+    fn new(url: Url, store: Weak<LinkStoreInner>) -> Self {
         Self {
             url,
             state: Default::default(),
+            store,
         }
     }
     fn state(&self) -> Result<MutexGuard<'_, LinkState>> {
         self.state
             .lock()
             .map_err(|_| anyhow!("Link state mutex was poisoned"))
+    }
+    pub fn store(&self) -> Result<LinkStore> {
+        self.store
+            .upgrade()
+            .ok_or_else(|| anyhow!("Link store has already been dropped"))
+    }
+    pub fn set_links(&self, urls: &[Url]) -> Result<()> {
+        if urls.is_empty() {
+            self.state()?.links.clear();
+            return Ok(());
+        }
+        // Hash and Eq depend only on the immutable `url` field.
+        // The mutex-protected state does not affect key identity.
+        #[allow(clippy::mutable_key_type)]
+        let mut links = HashSet::with_capacity(urls.len());
+        let store = self.store()?;
+        for url in urls {
+            links.insert(store.get_link(url)?);
+        }
+
+        self.state()?.links = links;
+        Ok(())
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        if let Some(store) = self.store.upgrade() {
+            store.deregister_link(self);
+        }
     }
 }
 
@@ -50,34 +82,70 @@ pub struct LinkStoreInner {
 
 pub type LinkStore = Arc<LinkStoreInner>;
 
-fn get_link_internal(links: &mut HashMap<Url, Weak<Link>>, url: &Url) -> Arc<Link> {
+fn get_link_internal(
+    store: Weak<LinkStoreInner>,
+    links: &mut HashMap<Url, Weak<Link>>,
+    url: &Url,
+) -> Arc<Link> {
     if let Some(link) = links.get(url).and_then(Weak::upgrade) {
         return link;
     }
 
     log::debug!("Creating new link for {:?}", url.to_string());
-    let link = Arc::new(Link::new(url.clone()));
+    let link = Arc::new(Link::new(url.clone(), store));
     links.insert(url.clone(), Arc::downgrade(&link));
     link
 }
 
-impl LinkStoreInner {
-    pub fn new(root_urls: &[Url]) -> LinkStore {
-        let mut links = HashMap::new();
+impl Drop for LinkStoreInner {
+    fn drop(&mut self) {
+        // Arc is already dropped so Link drop trait is disarmed
 
-        // Hash and Eq depend only on the immutable `url` field.
-        // The mutex-protected state does not affect key identity.
-        #[allow(clippy::mutable_key_type)]
-        let mut roots = HashSet::new();
-
-        for root_url in root_urls {
-            let root_link = get_link_internal(&mut links, root_url);
-            roots.insert(root_link);
+        // PoisonError::into_inner is fine here.
+        // We are dropping right now, so poison can be handled by best effort deregistering
+        let weak_links = std::mem::take(&mut self.links)
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut links = HashMap::with_capacity(weak_links.len());
+        for (key, weak_link) in weak_links {
+            if let Some(link) = weak_link.upgrade() {
+                links.insert(key, link);
+            }
         }
 
-        Arc::new(Self {
-            roots,
-            links: Mutex::new(links),
+        for link in std::mem::take(&mut self.roots) {
+            self.deregister_link(&link);
+            if let Some(l2) = links.remove(&link.url)
+                && !Arc::ptr_eq(&link, &l2)
+            {
+                self.deregister_link(&l2);
+            }
+        }
+        for link in links.values() {
+            self.deregister_link(link);
+        }
+    }
+}
+
+impl LinkStoreInner {
+    pub fn new(root_urls: &[Url]) -> LinkStore {
+        Arc::new_cyclic(|store| {
+            let mut links = HashMap::new();
+
+            // Hash and Eq depend only on the immutable `url` field.
+            // The mutex-protected state does not affect key identity.
+            #[allow(clippy::mutable_key_type)]
+            let mut roots = HashSet::new();
+
+            for root_url in root_urls {
+                let root_link = get_link_internal(store.clone(), &mut links, root_url);
+                roots.insert(root_link);
+            }
+
+            Self {
+                roots,
+                links: Mutex::new(links),
+            }
         })
     }
     pub fn links(&self) -> Result<MutexGuard<'_, HashMap<Url, Weak<Link>>>> {
@@ -85,9 +153,9 @@ impl LinkStoreInner {
             .lock()
             .map_err(|_| anyhow!("LinkStore links mutex was poisoned"))
     }
-    pub fn get_link(&self, url: &Url) -> Result<Arc<Link>> {
+    pub fn get_link(self: &Arc<Self>, url: &Url) -> Result<Arc<Link>> {
         let mut links = self.links()?;
-        Ok(get_link_internal(&mut links, url))
+        Ok(get_link_internal(Arc::downgrade(self), &mut links, url))
     }
     pub fn get_all_links(&self) -> Result<HashMap<Url, Arc<Link>>> {
         let mut links = HashMap::new();
@@ -98,6 +166,15 @@ impl LinkStoreInner {
             }
         }
         Ok(links)
+    }
+    fn deregister_link(&self, link: &Link) {
+        if let Err(error) = || -> Result<()> {
+            log::debug!("Deregister link for {:?}", link.url.to_string());
+            link.set_links(&[])?;
+            Ok(())
+        }() {
+            log::warn!("Failed to deregister link {:?}: {error:#}", link.url);
+        }
     }
     pub fn cleanup_non_reachable_links(&self) -> Result<()> {
         let links = self.links()?;
