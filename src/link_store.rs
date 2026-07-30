@@ -1,4 +1,5 @@
 use anyhow::{Result, anyhow};
+use derive_more::Debug;
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -139,13 +140,33 @@ impl Deref for WeakLinkMap {
     }
 }
 
+struct CallbackHandle {
+    link_callback: Box<dyn Fn(&Url) + Send + Sync>,
+    unlink_callback: Box<dyn Fn(&Url) + Send + Sync>,
+}
+impl CallbackHandle {
+    fn link(&self, url: &Url) {
+        (*self.link_callback)(url)
+    }
+    fn unlink(&self, url: &Url) {
+        (*self.unlink_callback)(url)
+    }
+}
+
 #[derive(Debug)]
 pub struct LinkStore {
     pub roots: LinkMap,
     links: Mutex<WeakLinkMap>,
+    #[debug(ignore)]
+    callbacks: CallbackHandle,
 }
 
-fn get_link_internal(store: Weak<LinkStore>, links: &mut WeakLinkMap, url: &Url) -> Arc<Link> {
+fn get_link_internal(
+    store: Weak<LinkStore>,
+    callbacks: &CallbackHandle,
+    links: &mut WeakLinkMap,
+    url: &Url,
+) -> Arc<Link> {
     if let Some(link) = links.get(url).and_then(Weak::upgrade) {
         return link;
     }
@@ -153,6 +174,7 @@ fn get_link_internal(store: Weak<LinkStore>, links: &mut WeakLinkMap, url: &Url)
     log::debug!("Creating new link for {:?}", url.to_string());
     let link = Arc::new(Link::new(url.clone(), store));
     links.insert(&link);
+    callbacks.link(&link.url);
     link
 }
 
@@ -182,19 +204,29 @@ impl Drop for LinkStore {
 }
 
 impl LinkStore {
-    pub fn new(root_urls: &[Url]) -> Arc<LinkStore> {
+    pub fn new(
+        root_urls: &[Url],
+        link_callback: impl Fn(&Url) + Send + Sync + 'static,
+        unlink_callback: impl Fn(&Url) + Send + Sync + 'static,
+    ) -> Arc<LinkStore> {
         Arc::new_cyclic(|store| {
             let mut roots: LinkMap = Default::default();
             let mut links: WeakLinkMap = Default::default();
 
+            let callbacks = CallbackHandle {
+                link_callback: Box::new(link_callback),
+                unlink_callback: Box::new(unlink_callback),
+            };
+
             for root_url in root_urls {
-                let root_link = get_link_internal(store.clone(), &mut links, root_url);
+                let root_link = get_link_internal(store.clone(), &callbacks, &mut links, root_url);
                 roots.insert(root_link);
             }
 
             Self {
                 roots,
                 links: Mutex::new(links),
+                callbacks,
             }
         })
     }
@@ -205,7 +237,12 @@ impl LinkStore {
     }
     pub fn get_link(self: &Arc<Self>, url: &Url) -> Result<Arc<Link>> {
         let mut links = self.lock_links()?;
-        Ok(get_link_internal(Arc::downgrade(self), &mut links, url))
+        Ok(get_link_internal(
+            Arc::downgrade(self),
+            &self.callbacks,
+            &mut links,
+            url,
+        ))
     }
     pub fn get_all_links(&self) -> Result<HashMap<Url, Arc<Link>>> {
         let mut links = HashMap::new();
@@ -225,6 +262,7 @@ impl LinkStore {
         }() {
             log::warn!("Failed to deregister link {:?}: {error:#}", link.url);
         }
+        self.callbacks.unlink(&link.url);
     }
     pub fn cleanup_non_reachable_links(&self) -> Result<()> {
         fn was_visited(visited_row: &[Arc<Link>], link: &Arc<Link>) -> bool {
@@ -261,10 +299,30 @@ impl LinkStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::MutexGuard;
+
+    type CallbackEvents = Arc<Mutex<Vec<Url>>>;
+
+    fn callback_recorder() -> (CallbackEvents, impl Fn(&Url) + Send + Sync + 'static) {
+        let recorder = Arc::new(Mutex::new(Vec::new()));
+
+        let recorder2 = recorder.clone();
+        let record_fn = move |url: &Url| {
+            recorder2.lock().unwrap().push(url.clone());
+        };
+
+        (recorder, record_fn)
+    }
+
+    fn locked_urls(events: &CallbackEvents) -> MutexGuard<'_, Vec<Url>> {
+        events.lock().unwrap()
+    }
 
     #[test]
     fn links_with_the_same_url_share_state() -> Result<()> {
-        let store = LinkStore::new(&[]);
+        let (linked, link_callback) = callback_recorder();
+        let (unlinked, unlink_callback) = callback_recorder();
+        let store = LinkStore::new(&[], link_callback, unlink_callback);
 
         let shared_url = Url::parse("https://example.com/shared")?;
         let different_url = Url::parse("https://example.com/different")?;
@@ -294,6 +352,25 @@ mod tests {
             assert!(links.is_empty());
         }
 
+        {
+            let linked = locked_urls(&linked);
+            assert_eq!(linked.len(), 2);
+            assert_eq!(linked[0], shared_url);
+            assert_eq!(linked[1], different_url);
+        }
+        assert!(locked_urls(&unlinked).is_empty());
+
+        drop(first_shared);
+        drop(second_shared);
+        drop(different);
+
+        {
+            let unlinked = locked_urls(&unlinked);
+            assert_eq!(unlinked.len(), 2);
+            assert!(unlinked.contains(&shared_url));
+            assert!(unlinked.contains(&different_url));
+        }
+
         Ok(())
     }
 
@@ -303,7 +380,13 @@ mod tests {
         let child_url = Url::parse("https://example.com/child")?;
         let orphan_a_url = Url::parse("https://example.com/orphan-a")?;
         let orphan_b_url = Url::parse("https://example.com/orphan-b")?;
-        let store = LinkStore::new(std::slice::from_ref(&root_url));
+        let (linked, link_callback) = callback_recorder();
+        let (unlinked, unlink_callback) = callback_recorder();
+        let store = LinkStore::new(
+            std::slice::from_ref(&root_url),
+            link_callback,
+            unlink_callback,
+        );
 
         let root = store.get_link(&root_url)?;
         let child = store.get_link(&child_url)?;
@@ -333,8 +416,25 @@ mod tests {
         assert!(all_links_before_drop.contains_key(&orphan_b_url));
         drop(all_links_before_drop);
 
+        {
+            let linked = locked_urls(&linked);
+            assert_eq!(linked.len(), 4);
+            assert!(linked.contains(&root_url));
+            assert!(linked.contains(&child_url));
+            assert!(linked.contains(&orphan_a_url));
+            assert!(linked.contains(&orphan_b_url));
+        }
+        assert!(locked_urls(&unlinked).is_empty());
+
         drop(orphan_a);
         drop(orphan_b);
+
+        {
+            let unlinked = locked_urls(&unlinked);
+            assert_eq!(unlinked.len(), 2);
+            assert!(unlinked.contains(&orphan_a_url));
+            assert!(unlinked.contains(&orphan_b_url));
+        }
 
         let all_links_after_drop = store.get_all_links()?;
         assert_eq!(all_links_after_drop.len(), 2);
@@ -342,6 +442,19 @@ mod tests {
         assert!(all_links_after_drop.contains_key(&child_url));
         assert!(!all_links_after_drop.contains_key(&orphan_a_url));
         assert!(!all_links_after_drop.contains_key(&orphan_b_url));
+
+        drop(root);
+        drop(child);
+        drop(store);
+
+        {
+            let unlinked = locked_urls(&unlinked);
+            assert_eq!(unlinked.len(), 4);
+            assert!(unlinked.contains(&root_url));
+            assert!(unlinked.contains(&child_url));
+            assert!(unlinked.contains(&orphan_a_url));
+            assert!(unlinked.contains(&orphan_b_url));
+        }
 
         Ok(())
     }
