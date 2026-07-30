@@ -1,60 +1,53 @@
 use anyhow::{Result, anyhow};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use url::Url;
-
-#[derive(Debug, Clone, Default)]
-pub struct LinkState {
-    pub links: HashSet<Arc<Link>>,
-}
 
 #[derive(Debug)]
 pub struct Link {
     pub url: Url,
-    state: Mutex<LinkState>,
-    store: Weak<LinkStoreInner>,
+    links: Mutex<LinkMap>,
+    pub store: Weak<LinkStore>,
 }
 
 impl Link {
-    fn new(url: Url, store: Weak<LinkStoreInner>) -> Self {
+    fn new(url: Url, store: Weak<LinkStore>) -> Self {
         Self {
             url,
-            state: Default::default(),
+            links: Default::default(),
             store,
         }
     }
-    fn state(&self) -> Result<MutexGuard<'_, LinkState>> {
-        self.state
+    fn lock_links(&self) -> Result<MutexGuard<'_, LinkMap>> {
+        self.links
             .lock()
-            .map_err(|_| anyhow!("Link state mutex was poisoned"))
+            .map_err(|_| anyhow!("Link links mutex was poisoned"))
     }
-    pub fn store(&self) -> Result<LinkStore> {
+    pub fn store(&self) -> Result<Arc<LinkStore>> {
         self.store
             .upgrade()
             .ok_or_else(|| anyhow!("Link store has already been dropped"))
     }
     pub fn set_links(&self, urls: &[Url]) -> Result<()> {
         if urls.is_empty() {
-            self.state()?.links.clear();
+            self.lock_links()?.clear();
             return Ok(());
         }
-        // Hash and Eq depend only on the immutable `url` field.
-        // The mutex-protected state does not affect key identity.
-        #[allow(clippy::mutable_key_type)]
-        let mut links = HashSet::with_capacity(urls.len());
+        let mut links = LinkMap::with_capacity(urls.len());
         let store = self.store()?;
         for url in urls {
             links.insert(store.get_link(url)?);
         }
 
-        self.state()?.links = links;
+        *self.lock_links()? = links;
         Ok(())
     }
 }
 
 impl Drop for Link {
     fn drop(&mut self) {
-        if let Some(store) = self.store.upgrade() {
+        if let Ok(store) = self.store() {
             store.deregister_link(self);
         }
     }
@@ -74,49 +67,110 @@ impl std::hash::Hash for Link {
     }
 }
 
-#[derive(Debug)]
-pub struct LinkStoreInner {
-    pub roots: HashSet<Arc<Link>>,
-    links: Mutex<HashMap<Url, Weak<Link>>>,
+#[derive(Debug, Default)]
+pub struct LinkMap(HashMap<Url, Arc<Link>>);
+impl LinkMap {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self(HashMap::with_capacity(capacity))
+    }
+    pub fn insert(&mut self, link: Arc<Link>) -> Option<Arc<Link>> {
+        self.0.insert(link.url.clone(), link)
+    }
+    pub fn remove(&mut self, link: &Link) -> Option<Arc<Link>> {
+        self.0.remove(&link.url)
+    }
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+impl Deref for LinkMap {
+    type Target = HashMap<Url, Arc<Link>>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
-pub type LinkStore = Arc<LinkStoreInner>;
+#[derive(Debug, Default)]
+pub struct WeakLinkMap(HashMap<Url, Weak<Link>>);
+impl WeakLinkMap {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self(HashMap::with_capacity(capacity))
+    }
+    pub fn insert(&mut self, link: &Arc<Link>) -> Option<Arc<Link>> {
+        self.0
+            .insert(link.url.clone(), Arc::downgrade(link))?
+            .upgrade()
+    }
+    pub fn remove(&mut self, link: &Link) -> Option<Arc<Link>> {
+        self.0.remove(&link.url)?.upgrade()
+    }
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+    pub fn filter_upgradable(&mut self) {
+        self.0.retain(|_, weak| weak.strong_count() > 0);
+    }
+    pub fn upgraded_and_filter(&mut self) -> LinkMap {
+        let mut link_map = LinkMap::default();
+        self.0.retain(|_, weak| {
+            if let Some(link) = weak.upgrade() {
+                link_map.insert(link);
+                true
+            } else {
+                false
+            }
+        });
+        link_map
+    }
+    pub fn upgraded(&self) -> LinkMap {
+        let mut link_map: LinkMap = Default::default();
+        for weak in self.values() {
+            if let Some(link) = weak.upgrade() {
+                link_map.insert(link);
+            }
+        }
+        link_map
+    }
+}
+impl Deref for WeakLinkMap {
+    type Target = HashMap<Url, Weak<Link>>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
-fn get_link_internal(
-    store: Weak<LinkStoreInner>,
-    links: &mut HashMap<Url, Weak<Link>>,
-    url: &Url,
-) -> Arc<Link> {
+#[derive(Debug)]
+pub struct LinkStore {
+    pub roots: LinkMap,
+    links: Mutex<WeakLinkMap>,
+}
+
+fn get_link_internal(store: Weak<LinkStore>, links: &mut WeakLinkMap, url: &Url) -> Arc<Link> {
     if let Some(link) = links.get(url).and_then(Weak::upgrade) {
         return link;
     }
 
     log::debug!("Creating new link for {:?}", url.to_string());
     let link = Arc::new(Link::new(url.clone(), store));
-    links.insert(url.clone(), Arc::downgrade(&link));
+    links.insert(&link);
     link
 }
 
-impl Drop for LinkStoreInner {
+impl Drop for LinkStore {
     fn drop(&mut self) {
         // Arc is already dropped so Link drop trait is disarmed
 
         // PoisonError::into_inner is fine here.
         // We are dropping right now, so poison can be handled by best effort deregistering
-        let weak_links = std::mem::take(&mut self.links)
+        let mut links = std::mem::take(&mut self.links)
             .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut links = HashMap::with_capacity(weak_links.len());
-        for (key, weak_link) in weak_links {
-            if let Some(link) = weak_link.upgrade() {
-                links.insert(key, link);
-            }
-        }
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgraded();
 
-        for link in std::mem::take(&mut self.roots) {
-            self.deregister_link(&link);
-            if let Some(l2) = links.remove(&link.url)
-                && !Arc::ptr_eq(&link, &l2)
+        for link in std::mem::take(&mut self.roots).values() {
+            self.deregister_link(link);
+            if let Some(l2) = links.remove(link)
+                && !Arc::ptr_eq(link, &l2)
             {
                 self.deregister_link(&l2);
             }
@@ -127,15 +181,11 @@ impl Drop for LinkStoreInner {
     }
 }
 
-impl LinkStoreInner {
-    pub fn new(root_urls: &[Url]) -> LinkStore {
+impl LinkStore {
+    pub fn new(root_urls: &[Url]) -> Arc<LinkStore> {
         Arc::new_cyclic(|store| {
-            let mut links = HashMap::new();
-
-            // Hash and Eq depend only on the immutable `url` field.
-            // The mutex-protected state does not affect key identity.
-            #[allow(clippy::mutable_key_type)]
-            let mut roots = HashSet::new();
+            let mut roots: LinkMap = Default::default();
+            let mut links: WeakLinkMap = Default::default();
 
             for root_url in root_urls {
                 let root_link = get_link_internal(store.clone(), &mut links, root_url);
@@ -148,18 +198,18 @@ impl LinkStoreInner {
             }
         })
     }
-    pub fn links(&self) -> Result<MutexGuard<'_, HashMap<Url, Weak<Link>>>> {
+    pub fn lock_links(&self) -> Result<MutexGuard<'_, WeakLinkMap>> {
         self.links
             .lock()
             .map_err(|_| anyhow!("LinkStore links mutex was poisoned"))
     }
     pub fn get_link(self: &Arc<Self>, url: &Url) -> Result<Arc<Link>> {
-        let mut links = self.links()?;
+        let mut links = self.lock_links()?;
         Ok(get_link_internal(Arc::downgrade(self), &mut links, url))
     }
     pub fn get_all_links(&self) -> Result<HashMap<Url, Arc<Link>>> {
         let mut links = HashMap::new();
-        let weak_links = self.links()?.clone();
+        let weak_links = self.lock_links()?.clone();
         for (url, weak_link) in weak_links {
             if let Some(link) = weak_link.upgrade() {
                 links.insert(url, link);
@@ -177,25 +227,33 @@ impl LinkStoreInner {
         }
     }
     pub fn cleanup_non_reachable_links(&self) -> Result<()> {
-        let links = self.links()?;
-        let mut to_check: Vec<Arc<Link>> = self.roots.iter().cloned().collect();
-        #[allow(clippy::mutable_key_type)]
-        let mut visited = HashSet::new();
+        fn was_visited(visited_row: &[Arc<Link>], link: &Arc<Link>) -> bool {
+            visited_row
+                .iter()
+                .any(|visited_cell| Arc::ptr_eq(link, visited_cell))
+        }
+        let mut weak_links = self.lock_links()?;
+        let links = weak_links.upgraded_and_filter();
+        let mut to_check: Vec<Arc<Link>> = self.roots.values().cloned().collect();
+        let mut visited: HashMap<Url, Vec<Arc<Link>>> = Default::default();
         while let Some(link) = to_check.pop() {
-            if !visited.insert(link.clone()) {
-                continue;
+            let visited_row = visited.entry(link.url.clone()).or_default();
+            if !was_visited(visited_row, &link) {
+                to_check.extend(link.lock_links()?.values().cloned());
+                visited_row.push(link);
             }
-            to_check.extend(link.state()?.links.iter().cloned());
         }
-        for (_url, weak_link) in links.iter() {
-            if let Some(link) = weak_link.upgrade()
-                && !visited.contains(&link)
+        for link in links.values() {
+            if let Some(visited_row) = visited.get(&link.url)
+                && was_visited(visited_row, link)
             {
-                // Removal from links breaks the contract, so lets delete outgoing links to break
+            } else {
+                // Removal from links breaks the invariant, so lets delete outgoing links to break
                 // cycles
-                link.state()?.links.clear();
+                link.lock_links()?.clear();
             }
         }
+        drop(weak_links);
         Ok(())
     }
 }
@@ -206,7 +264,7 @@ mod tests {
 
     #[test]
     fn links_with_the_same_url_share_state() -> Result<()> {
-        let store = LinkStoreInner::new(&[]);
+        let store = LinkStore::new(&[]);
 
         let shared_url = Url::parse("https://example.com/shared")?;
         let different_url = Url::parse("https://example.com/different")?;
@@ -219,24 +277,21 @@ mod tests {
         assert!(Arc::ptr_eq(&first_shared, &second_shared));
         assert!(!Arc::ptr_eq(&first_shared, &different));
 
-        {
-            let mut state = first_shared.state()?;
-            state.links.insert(Arc::clone(&different));
-        }
+        first_shared.lock_links()?.insert(Arc::clone(&different));
 
         // Updating one handle for the shared URL should be visible through
         // the other handle.
         {
-            let state = second_shared.state()?;
+            let links = second_shared.lock_links()?;
 
-            assert_eq!(state.links.len(), 1);
-            assert!(state.links.iter().any(|link| Arc::ptr_eq(link, &different)));
+            assert_eq!(links.len(), 1);
+            assert!(links.values().any(|link| Arc::ptr_eq(link, &different)));
         }
 
         // The Link with a different URL should retain its own independent state.
         {
-            let state = different.state()?;
-            assert!(state.links.is_empty());
+            let links = different.lock_links()?;
+            assert!(links.is_empty());
         }
 
         Ok(())
@@ -248,37 +303,29 @@ mod tests {
         let child_url = Url::parse("https://example.com/child")?;
         let orphan_a_url = Url::parse("https://example.com/orphan-a")?;
         let orphan_b_url = Url::parse("https://example.com/orphan-b")?;
-        let store = LinkStoreInner::new(std::slice::from_ref(&root_url));
+        let store = LinkStore::new(std::slice::from_ref(&root_url));
 
         let root = store.get_link(&root_url)?;
         let child = store.get_link(&child_url)?;
         let orphan_a = store.get_link(&orphan_a_url)?;
         let orphan_b = store.get_link(&orphan_b_url)?;
 
-        {
-            let mut root_state = root.state()?;
-            root_state.links.insert(Arc::clone(&child));
-        }
-        {
-            let mut orphan_a_state = orphan_a.state()?;
-            orphan_a_state.links.insert(Arc::clone(&orphan_b));
-        }
-        {
-            let mut orphan_b_state = orphan_b.state()?;
-            orphan_b_state.links.insert(Arc::clone(&orphan_a));
-        }
+        root.lock_links()?.insert(Arc::clone(&child));
+
+        orphan_a.lock_links()?.insert(Arc::clone(&orphan_b));
+
+        orphan_b.lock_links()?.insert(Arc::clone(&orphan_a));
 
         store.cleanup_non_reachable_links()?;
 
-        assert_eq!(root.state()?.links.len(), 1);
+        assert_eq!(root.lock_links()?.len(), 1);
         assert!(
-            root.state()?
-                .links
-                .iter()
+            root.lock_links()?
+                .values()
                 .any(|link| Arc::ptr_eq(link, &child))
         );
-        assert!(orphan_a.state()?.links.is_empty());
-        assert!(orphan_b.state()?.links.is_empty());
+        assert!(orphan_a.lock_links()?.is_empty());
+        assert!(orphan_b.lock_links()?.is_empty());
 
         let all_links_before_drop = store.get_all_links()?;
         assert_eq!(all_links_before_drop.len(), 4);
