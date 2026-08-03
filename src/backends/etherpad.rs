@@ -1,7 +1,6 @@
-use super::{FetchSnapshot, PadBackend};
-use crate::config::PlatformRuntime;
+use super::PadBackend;
+use crate::git_store::Frontmatter;
 use anyhow::{Context, Result, bail};
-use async_trait::async_trait;
 use regex::Regex;
 use serde_json::Value;
 use std::sync::OnceLock;
@@ -40,33 +39,53 @@ impl EtherpadBackend {
             other => bail!("unsupported URL scheme for etherpad backend: {}", other),
         }
     }
-
-    fn snapshot_from_markdown(&self, raw_export: &str, base: &Url) -> Result<FetchSnapshot> {
-        let markdown = parse_etherpad_export(raw_export)?;
-        let title = title_from_markdown(&markdown);
-        let links = extract_links(&markdown, base);
-        Ok(FetchSnapshot {
-            title,
-            markdown,
-            links,
-        })
-    }
 }
 
-#[async_trait]
 impl PadBackend for EtherpadBackend {
     fn kind(&self) -> &'static str {
         "etherpad"
     }
 
-    async fn fetch(&self, _platform: &PlatformRuntime, url: &Url) -> Result<FetchSnapshot> {
+    fn parse_links(&self, url: &Url, content: &str) -> Result<Vec<Url>> {
+        static LINK_RE: OnceLock<Regex> = OnceLock::new();
+        static URL_RE: OnceLock<Regex> = OnceLock::new();
+        let link_regex = LINK_RE.get_or_init(|| Regex::new(r"\[[^\]]+\]\(([^\)\s]+)\)").unwrap());
+        let url_regex =
+            URL_RE.get_or_init(|| Regex::new(r#"(?i)\bhttps?://[^\s<>()\[\]{}"']+"#).unwrap());
+        let mut links = Vec::new();
+        for captures in link_regex.captures_iter(content) {
+            if let Some(raw) = captures.get(1) {
+                let raw = raw.as_str().trim_matches('"');
+                if let Ok(link) = url.join(raw) {
+                    links.push(link);
+                }
+            }
+        }
+        for raw in url_regex.find_iter(content).map(|m| m.as_str()) {
+            let raw = raw.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+            if let Ok(link) = url.join(raw) {
+                links.push(link);
+            }
+        }
+        links.sort();
+        links.dedup();
+        Ok(links)
+    }
+
+    async fn fetch(&self, url: &Url) -> Result<(Frontmatter, String)> {
         let raw_export = self.fetch_markdown(url).await?;
-        self.snapshot_from_markdown(&raw_export, url)
+        let content = parse_etherpad_export(&raw_export)?;
+        let frontmatter = Frontmatter {
+            url: url.clone(),
+            title: title_from_markdown(&content),
+        };
+        Ok((frontmatter, content))
     }
 }
 
 fn parse_etherpad_export(raw_export: &str) -> Result<String> {
-    let export: Value = serde_json::from_str(raw_export).context("failed to parse etherpad export")?;
+    let export: Value =
+        serde_json::from_str(raw_export).context("failed to parse etherpad export")?;
     let document = export
         .as_object()
         .and_then(|object| {
@@ -94,31 +113,6 @@ fn title_from_markdown(markdown: &str) -> Option<String> {
     None
 }
 
-fn extract_links(markdown: &str, base: &Url) -> Vec<Url> {
-    static LINK_RE: OnceLock<Regex> = OnceLock::new();
-    static URL_RE: OnceLock<Regex> = OnceLock::new();
-    let link_regex = LINK_RE.get_or_init(|| Regex::new(r"\[[^\]]+\]\(([^\)\s]+)\)").unwrap());
-    let url_regex = URL_RE.get_or_init(|| Regex::new(r#"(?i)\bhttps?://[^\s<>()\[\]{}"']+"#).unwrap());
-    let mut links = Vec::new();
-    for captures in link_regex.captures_iter(markdown) {
-        if let Some(raw) = captures.get(1) {
-            let raw = raw.as_str().trim_matches('"');
-            if let Ok(link) = base.join(raw) {
-                links.push(link);
-            }
-        }
-    }
-    for raw in url_regex.find_iter(markdown).map(|m| m.as_str()) {
-        let raw = raw.trim_end_matches(['.', ',', ';', ':', '!', '?']);
-        if let Ok(link) = base.join(raw) {
-            links.push(link);
-        }
-    }
-    links.sort();
-    links.dedup();
-    links
-}
-
 fn export_etherpad_url(url: &Url) -> Url {
     let mut export_url = url.clone();
     let path = export_url.path().trim_end_matches('/');
@@ -133,72 +127,57 @@ fn export_etherpad_url(url: &Url) -> Url {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{PlatformConfig, PlatformRuntime};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    fn platform() -> PlatformRuntime {
-        PlatformRuntime {
-            config: PlatformConfig {
-                name: "example".into(),
-                kind: "etherpad".into(),
-                match_pattern: r"^https?://127\.0\.0\.1:.*$".into(),
-                archive_root: "example".into(),
-                poll_interval_secs: 10,
-                domain_gap_secs: 1,
-                max_backoff_secs: 100,
-            },
-            matcher: Regex::new(r"^https?://127\.0\.0\.1:.*$").unwrap(),
-        }
-    }
-
     #[tokio::test]
-    async fn fetches_etherpad_markdown_snapshot() {
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        let addr = listener.local_addr().unwrap();
+    async fn fetches_etherpad_markdown_snapshot() -> Result<()> {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let addr = listener.local_addr()?;
 
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
+            let (mut socket, _) = listener.accept().await?;
             let mut request = vec![0u8; 4096];
-            let n = socket.read(&mut request).await.unwrap();
+            let n = socket.read(&mut request).await?;
             let request = String::from_utf8_lossy(&request[..n]);
             assert!(request.starts_with("GET /pad/export/etherpad HTTP/1.1"));
             let body = format!(
                 r##"{{"pad:pad":{{"atext":{{"text":"# Pad Title\n\nHello http://{addr}/child\n\nhttps://example.invalid/abs\n"}}}}}}"##,
                 addr = addr
             );
-            let response = concat!("HTTP/1.1 200 OK\r\n", "Content-Type: text/plain; charset=utf-8\r\n", "Connection: close\r\n");
+            let response = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/plain; charset=utf-8\r\n",
+                "Connection: close\r\n"
+            );
             let response = format!("{}Content-Length: {}\r\n\r\n{}", response, body.len(), body);
-            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.write_all(response.as_bytes()).await?;
+
+            Ok(())
         });
 
         let backend = EtherpadBackend::new();
-        let url = Url::parse(&format!("http://{addr}/pad")).unwrap();
-        let snapshot = backend.fetch(&platform(), &url).await.unwrap();
+        let url = Url::parse(&format!("http://{addr}/pad"))?;
+        let (frontmatter, markdown) = backend.fetch(&url).await?;
+        let links = backend.parse_links(&url, &markdown)?;
 
-        assert_eq!(snapshot.title.as_deref(), Some("Pad Title"));
+        assert_eq!(frontmatter.title.as_deref(), Some("Pad Title"));
         assert_eq!(
-            snapshot.markdown,
-            format!(
-                "# Pad Title\n\nHello http://{addr}/child\n\nhttps://example.invalid/abs\n"
-            )
+            markdown,
+            format!("# Pad Title\n\nHello http://{addr}/child\n\nhttps://example.invalid/abs\n")
         );
-        assert_eq!(snapshot.links.len(), 2);
+        assert_eq!(links.len(), 2);
         assert!(
-            snapshot
-                .links
+            links
                 .iter()
-                .any(|link| link.as_str() == &format!("http://{addr}/child"))
+                .any(|link| link.as_str() == format!("http://{addr}/child"))
         );
         assert!(
-            snapshot
-                .links
+            links
                 .iter()
                 .any(|link| link.as_str() == "https://example.invalid/abs")
         );
 
-        server.await.unwrap();
+        server.await?
     }
 }

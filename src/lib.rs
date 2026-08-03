@@ -1,5 +1,6 @@
 pub mod app;
 pub mod backends;
+pub mod bootstrap;
 pub mod config;
 pub mod git_store;
 pub mod graph;

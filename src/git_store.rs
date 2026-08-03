@@ -10,7 +10,7 @@ use url::Url;
 
 #[derive(Debug)]
 pub struct ArchiveRepo {
-    repo: GitRepo,
+    pub repo: GitRepo,
 }
 
 #[derive(Debug, Clone)]
@@ -27,15 +27,35 @@ pub struct RootConfig {
     pub platform: String,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RootsFile {
+    roots: Vec<RootConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Frontmatter {
+    pub url: Url,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
 impl ArchiveRepo {
-    pub fn new(root: impl AsRef<Path>) -> Result<Self> {
-        let root = root.as_ref();
-        log::info!("Initialize repo at {:}", root.display());
-        // TODO: fetch and hard-reset to remote tracking branch
-        // TODO: log::info result of the fetch iff this changed the repo
-        Ok(Self {
-            repo: GitRepo::new(root)?,
-        })
+    pub async fn new(root: impl AsRef<Path>) -> Result<Self> {
+        let mut repo = GitRepo::new(root)?;
+        repo.hard_reset_to_upstream().await?;
+        Ok(Self { repo })
+    }
+
+    pub async fn get_roots(&self) -> Result<Vec<RootConfig>> {
+        let file_contents = self.repo.read_file("roots.toml").await?;
+        let toml: RootsFile = toml::from_str(&file_contents)?;
+        Ok(toml.roots)
+    }
+
+    pub async fn read_document2(&self, rel_path: impl AsRef<Path>) -> Result<()> {
+        let raw = self.repo.read_file(rel_path).await?;
+        let (metadata, rest): (Frontmatter, _) = markdown_frontmatter::parse(&raw)?;
+        todo!()
     }
 
     pub async fn scan_documents(&self) -> Result<Vec<ArchivedDocument>> {
@@ -72,8 +92,8 @@ impl ArchiveRepo {
         }
     }
 
-    async fn read_document(&self, path: impl AsRef<Path>) -> Result<Option<ArchivedDocument>> {
-        let raw = self.repo.read_file(path).await?;
+    async fn read_document(&self, rel_path: impl AsRef<Path>) -> Result<Option<ArchivedDocument>> {
+        let raw = self.repo.read_file(rel_path).await?;
         Ok(parse_document(&raw))
     }
 }
@@ -134,63 +154,111 @@ mod tests {
         }
     }
 
-    fn setup_repo() -> Result<(TempDir, TempDir)> {
-        let remote = tempdir()?;
-        let repo = tempdir()?;
-        std::fs::create_dir_all(&remote).expect("remote dir");
-        std::fs::create_dir_all(&repo).expect("repo dir");
-        git(&remote, &["init", "--bare"]);
-        git(&repo, &["init"]);
-        git(&repo, &["config", "user.name", "pad-sync"]);
-        git(&repo, &["config", "user.email", "pad-sync@example.invalid"]);
-        std::fs::write(repo.path().join(".gitignore"), "\n").expect("gitignore");
-        git(&repo, &["add", ".gitignore"]);
-        git(
-            &repo,
-            &["-c", "commit.gpgsign=false", "commit", "-m", "initial"],
-        );
-        git(&repo, &["branch", "-M", "main"]);
-        git(
-            &repo,
-            &["remote", "add", "origin", remote.path().to_str().unwrap()],
-        );
-        git(&repo, &["push", "-u", "origin", "main"]);
-        Ok((repo, remote))
+    struct TestArchiveRepo {
+        repo_path: TempDir,
+        remote_path: TempDir,
+        repo: ArchiveRepo,
+    }
+    impl std::ops::Deref for TestArchiveRepo {
+        type Target = ArchiveRepo;
+        fn deref(&self) -> &Self::Target {
+            &self.repo
+        }
+    }
+    impl std::ops::DerefMut for TestArchiveRepo {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.repo
+        }
+    }
+    impl TestArchiveRepo {
+        pub async fn new() -> Result<Self> {
+            let remote = tempdir()?;
+            let repo = tempdir()?;
+            std::fs::create_dir_all(&remote).expect("remote dir");
+            std::fs::create_dir_all(&repo).expect("repo dir");
+            git(&remote, &["init", "--bare"]);
+            git(&repo, &["init"]);
+            git(&repo, &["config", "user.name", "pad-sync"]);
+            git(&repo, &["config", "user.email", "pad-sync@example.invalid"]);
+            std::fs::write(repo.path().join(".gitignore"), "\n").expect("gitignore");
+            git(&repo, &["add", ".gitignore"]);
+            git(
+                &repo,
+                &["-c", "commit.gpgsign=false", "commit", "-m", "initial"],
+            );
+            git(&repo, &["branch", "-M", "main"]);
+            git(
+                &repo,
+                &["remote", "add", "origin", remote.path().to_str().unwrap()],
+            );
+            git(&repo, &["push", "-u", "origin", "main"]);
+            let archive_repo = ArchiveRepo::new(&repo).await?;
+            Ok(TestArchiveRepo {
+                repo_path: repo,
+                remote_path: remote,
+                repo: archive_repo,
+            })
+        }
+        pub fn path(&self) -> &Path {
+            self.repo_path.as_ref()
+        }
+        pub fn remote(&self) -> &Path {
+            self.remote_path.as_ref()
+        }
+    }
+
+    #[tokio::test]
+    async fn loads_roots() -> Result<()> {
+        let archive = TestArchiveRepo::new().await?;
+
+        fs::write(
+            archive.path().join("roots.toml"),
+            r#"
+[[roots]]
+url = "https://example.invalid/root"
+platform = "example"
+"#,
+        )
+        .await?;
+
+        println!("Archive: {}", archive.path().display());
+
+        let roots = archive.get_roots().await?;
+        assert_eq!(roots.len(), 1);
+        Ok(())
     }
 
     #[tokio::test]
     async fn write_document_commits_and_pushes_each_change() -> Result<()> {
-        let (repo, remote) = setup_repo()?;
-        let mut archive = ArchiveRepo::new(&repo)?;
+        let mut archive = TestArchiveRepo::new().await?;
 
         archive
             .write_document(&sample_node("# Pad\n\nFirst\n"))
             .await
             .unwrap();
-        assert_eq!(commit_count(&remote, "main"), 2);
+        assert_eq!(commit_count(archive.remote(), "main"), 2);
 
         archive
             .write_document(&sample_node("# Pad\n\nSecond\n"))
             .await
             .unwrap();
-        assert_eq!(commit_count(&remote, "main"), 3);
+        assert_eq!(commit_count(archive.remote(), "main"), 3);
 
         Ok(())
     }
 
     #[tokio::test]
     async fn delete_document_commits_and_pushes_removals() -> Result<()> {
-        let (repo, remote) = setup_repo()?;
-        let mut archive = ArchiveRepo::new(&repo)?;
+        let mut archive = TestArchiveRepo::new().await?;
 
         archive
             .write_document(&sample_node("# Pad\n\nFirst\n"))
             .await
             .unwrap();
-        assert_eq!(commit_count(&remote, "main"), 2);
+        assert_eq!(commit_count(archive.remote(), "main"), 2);
 
         archive.delete_document("pads/pad.md").await.unwrap();
-        assert_eq!(commit_count(&remote, "main"), 3);
+        assert_eq!(commit_count(archive.remote(), "main"), 3);
 
         Ok(())
     }
@@ -349,6 +417,14 @@ impl GitRepo {
 
     pub async fn fetch(&mut self) -> Result<()> {
         self.unchecked_run_git_ok("git fetch", ["fetch", "--quiet"])
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn hard_reset_to_upstream(&mut self) -> Result<()> {
+        self.fetch().await?;
+
+        self.unchecked_run_git_ok("git reset", ["reset", "--quiet", "--hard", "@{upstream}"])
             .await
             .map(|_| ())
     }

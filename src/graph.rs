@@ -1,4 +1,7 @@
-use crate::config::{PlatformRuntime, RootConfig, WorkspaceConfig};
+use crate::{
+    config::{Platform, WorkspaceConfig},
+    git_store::RootConfig,
+};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -64,6 +67,7 @@ impl GraphStore {
     pub fn seed_from_workspace(
         mut self,
         workspace: &WorkspaceConfig,
+        roots: &[RootConfig],
         archive_root: &std::path::Path,
         state: ArchiveState,
         scanned_documents: Vec<crate::git_store::ArchivedDocument>,
@@ -79,12 +83,8 @@ impl GraphStore {
             self.upsert_from_scanned(workspace, archive_root, doc, now)?;
         }
 
-        for root in &workspace.roots {
-            if !root.enabled {
-                continue;
-            }
-            let url = Url::parse(&root.url)?;
-            self.seed_root(workspace, archive_root, url, root, now)?;
+        for root in roots {
+            self.seed_root(workspace, archive_root, root.url.clone(), root, now)?;
         }
 
         for doc in state.documents {
@@ -164,21 +164,21 @@ impl GraphStore {
     pub fn upsert_placeholder(
         &mut self,
         url: Url,
-        platform: &PlatformRuntime,
+        platform: &Platform,
         archive_root: &std::path::Path,
         is_root: bool,
         now: u64,
     ) -> Result<&mut DocumentNode> {
-        let archive_path = archive_path_for_url(archive_root, &platform.config.archive_root, &url)?;
-        let poll_interval_secs = platform.config.poll_interval_secs;
-        let domain_gap_secs = platform.config.domain_gap_secs;
-        let max_backoff_secs = platform.config.max_backoff_secs;
+        let archive_path = archive_path_for_url(archive_root, &platform.archive_root, &url)?;
+        let poll_interval_secs = platform.poll_interval_secs;
+        let domain_gap_secs = platform.domain_gap_secs;
+        let max_backoff_secs = platform.max_backoff_secs;
         let node = self
             .documents
             .entry(url.clone())
             .or_insert_with(|| DocumentNode {
                 url: url.clone(),
-                platform: platform.config.name.clone(),
+                platform: platform.name.clone(),
                 archive_path: archive_path.clone(),
                 title: None,
                 markdown: None,
@@ -193,7 +193,7 @@ impl GraphStore {
                 domain_gap_secs,
                 max_backoff_secs,
             });
-        node.platform = platform.config.name.clone();
+        node.platform = platform.name.clone();
         node.archive_path = archive_path;
         node.is_root |= is_root;
         node.poll_interval_secs = poll_interval_secs;
@@ -230,7 +230,7 @@ impl GraphStore {
             domain.clone(),
             DomainState {
                 domain,
-                next_allowed_unix: now.saturating_add(platform.config.domain_gap_secs),
+                next_allowed_unix: now.saturating_add(platform.domain_gap_secs),
                 failure_count: 0,
             },
         );
@@ -275,7 +275,7 @@ impl GraphStore {
             entry.failure_count = entry.failure_count.saturating_add(1);
             let backoff = 1u64 << (entry.failure_count.min(10) as u32);
             entry.next_allowed_unix =
-                now.saturating_add(platform.config.domain_gap_secs.saturating_mul(backoff));
+                now.saturating_add(platform.domain_gap_secs.saturating_mul(backoff));
         }
         Ok(())
     }
@@ -474,62 +474,58 @@ fn failure_delay(node: &DocumentNode) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{PlatformConfig, PlatformRuntime, RootConfig, WorkspaceConfig};
+    use crate::config::{Platform, WorkspaceConfig};
     use regex::Regex;
     use std::path::PathBuf;
 
-    fn workspace() -> WorkspaceConfig {
-        WorkspaceConfig {
+    fn workspace() -> Result<(WorkspaceConfig, Vec<RootConfig>)> {
+        let workspace = WorkspaceConfig {
             repo_root: PathBuf::from("/tmp/archive"),
-            platforms: vec![PlatformRuntime {
-                config: PlatformConfig {
-                    name: "example".to_string(),
-                    kind: "etherpad".to_string(),
-                    match_pattern: r"^https?://example\.invalid/.*$".to_string(),
-                    archive_root: "example".to_string(),
-                    poll_interval_secs: 10,
-                    domain_gap_secs: 1,
-                    max_backoff_secs: 100,
-                },
+            platforms: vec![Platform {
+                name: "example".to_string(),
+                kind: "etherpad".to_string(),
                 matcher: Regex::new(r"^https?://example\.invalid/.*$").unwrap(),
+                archive_root: "example".to_string(),
+                poll_interval_secs: 10,
+                domain_gap_secs: 1,
+                max_backoff_secs: 100,
             }],
-            roots: vec![RootConfig {
-                url: "https://example.invalid/root".to_string(),
-                platform: "example".to_string(),
-                enabled: true,
-                label: None,
-            }],
-        }
+        };
+        let roots = vec![RootConfig {
+            url: Url::parse("https://example.invalid/root")?,
+            platform: "example".to_string(),
+        }];
+        Ok((workspace, roots))
     }
 
     #[test]
-    fn schedule_respects_roots() {
-        let workspace = workspace();
+    fn schedule_respects_roots() -> Result<()> {
+        let (workspace, roots) = workspace()?;
         let graph = GraphStore::default();
-        let graph = graph
-            .seed_from_workspace(
-                &workspace,
-                std::path::Path::new("/tmp/archive"),
-                ArchiveState::default(),
-                vec![],
-                0,
-            )
-            .unwrap();
+        let graph = graph.seed_from_workspace(
+            &workspace,
+            &roots,
+            std::path::Path::new("/tmp/archive"),
+            ArchiveState::default(),
+            vec![],
+            0,
+        )?;
         assert!(
             graph
                 .documents
-                .contains_key(&Url::parse("https://example.invalid/root").unwrap())
+                .contains_key(&Url::parse("https://example.invalid/root")?)
         );
+        Ok(())
     }
 
     #[test]
-    fn path_is_stable() {
+    fn path_is_stable() -> Result<()> {
         let path = archive_path_for_url(
             std::path::Path::new("/archive"),
             "example",
-            &Url::parse("https://example.invalid/a/b?c=d").unwrap(),
-        )
-        .unwrap();
+            &Url::parse("https://example.invalid/a/b?c=d")?,
+        )?;
         assert!(path.ends_with("example/a/b__q_c=d.md"));
+        Ok(())
     }
 }

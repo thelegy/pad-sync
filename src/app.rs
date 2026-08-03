@@ -1,7 +1,8 @@
-use crate::{
-    backends::BackendRegistry, config::WorkspaceConfig, git_store::ArchiveRepo, graph::GraphStore,
-    scheduler::Scheduler,
-};
+use crate::backends::BackendRegistry;
+use crate::config::WorkspaceConfig;
+use crate::git_store::ArchiveRepo;
+use crate::graph::GraphStore;
+use crate::scheduler::Scheduler;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use futures::stream::{self, StreamExt};
@@ -60,11 +61,7 @@ pub async fn run() -> Result<()> {
         }
         Command::Validate => {
             let workspace = WorkspaceConfig::load(&cli.archive_repo).await?;
-            info!(
-                "loaded {} platforms and {} roots",
-                workspace.platforms.len(),
-                workspace.roots.len()
-            );
+            info!("loaded {} platforms", workspace.platforms.len(),);
             Ok(())
         }
         Command::Once => {
@@ -92,18 +89,21 @@ struct AppContext {
     workspace: WorkspaceConfig,
     repo: RwLock<ArchiveRepo>,
     repo_path: Arc<PathBuf>,
-    backend_registry: BackendRegistry,
+    backend_registry: Arc<BackendRegistry>,
     graph: GraphStore,
 }
 
 impl AppContext {
     async fn load(repo_root: PathBuf) -> Result<Self> {
+        let repo = ArchiveRepo::new(&repo_root).await?;
+        let roots = repo.get_roots().await?;
+        let repo = RwLock::new(repo);
         let workspace = WorkspaceConfig::load(&repo_root).await?;
-        let repo = RwLock::new(ArchiveRepo::new(&repo_root)?);
         let scanned = repo.write().await.scan_documents().await?;
         let now = unix_now();
         let graph = GraphStore::default().seed_from_workspace(
             &workspace,
+            &roots,
             &repo_root,
             crate::graph::ArchiveState::default(),
             scanned,
@@ -113,7 +113,7 @@ impl AppContext {
             workspace,
             repo,
             repo_path: Arc::new(repo_root),
-            backend_registry: BackendRegistry::new(),
+            backend_registry: Arc::default(),
             graph,
         })
     }
@@ -133,7 +133,7 @@ async fn run_once(
 
     info!("fetching {} document(s)", batch.len());
     let workspace = context.workspace.clone();
-    let registry = context.backend_registry.clone();
+    let registry = &context.backend_registry;
     let mut repo = context.repo.write().await;
 
     let results = stream::iter(batch.into_iter().map(|url| {
@@ -143,8 +143,8 @@ async fn run_once(
             let platform = workspace
                 .platform_for_url(&url)
                 .context("no matching platform for url")?;
-            let backend = registry.backend_for_kind(&platform.config.kind)?;
-            let snapshot = backend.fetch(platform, &url).await;
+            let backend = registry.backend_for_kind(&platform.kind)?;
+            let snapshot = backend.fetch_legacy(platform, &url).await;
             Ok::<_, anyhow::Error>((url, snapshot))
         }
     }))
