@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::signal;
+use tokio::{signal, sync::RwLock};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -90,7 +90,8 @@ pub async fn run() -> Result<()> {
 
 struct AppContext {
     workspace: WorkspaceConfig,
-    repo: Arc<ArchiveRepo>,
+    repo: RwLock<ArchiveRepo>,
+    repo_path: Arc<PathBuf>,
     backend_registry: BackendRegistry,
     graph: GraphStore,
 }
@@ -98,8 +99,8 @@ struct AppContext {
 impl AppContext {
     async fn load(repo_root: PathBuf) -> Result<Self> {
         let workspace = WorkspaceConfig::load(&repo_root).await?;
-        let repo = Arc::new(ArchiveRepo::new(&repo_root));
-        let scanned = repo.scan_documents().await?;
+        let repo = RwLock::new(ArchiveRepo::new(&repo_root)?);
+        let scanned = repo.write().await.scan_documents().await?;
         let now = unix_now();
         let graph = GraphStore::default().seed_from_workspace(
             &workspace,
@@ -111,6 +112,7 @@ impl AppContext {
         Ok(Self {
             workspace,
             repo,
+            repo_path: Arc::new(repo_root),
             backend_registry: BackendRegistry::new(),
             graph,
         })
@@ -132,7 +134,7 @@ async fn run_once(
     info!("fetching {} document(s)", batch.len());
     let workspace = context.workspace.clone();
     let registry = context.backend_registry.clone();
-    let repo = context.repo.clone();
+    let mut repo = context.repo.write().await;
 
     let results = stream::iter(batch.into_iter().map(|url| {
         let workspace = workspace.clone();
@@ -156,7 +158,7 @@ async fn run_once(
             Ok(snapshot) => {
                 let discovered = graph.record_success(
                     &workspace,
-                    &repo.root,
+                    &context.repo_path,
                     &url,
                     snapshot.title,
                     snapshot.markdown,

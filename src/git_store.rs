@@ -1,6 +1,5 @@
 use crate::graph::DocumentNode;
 use anyhow::{Context, Result};
-use log::info;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -8,11 +7,10 @@ use std::process::Output;
 use tokio::fs;
 use tokio::process::Command;
 use url::Url;
-use walkdir::WalkDir;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ArchiveRepo {
-    pub root: PathBuf,
+    repo: GitRepo,
 }
 
 #[derive(Debug, Clone)]
@@ -23,122 +21,60 @@ pub struct ArchivedDocument {
     pub links: Vec<Url>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RootConfig {
+    pub url: Url,
+    pub platform: String,
+}
+
 impl ArchiveRepo {
-    pub fn new(root: impl AsRef<Path>) -> Self {
-        Self {
-            root: root.as_ref().to_path_buf(),
-        }
+    pub fn new(root: impl AsRef<Path>) -> Result<Self> {
+        let root = root.as_ref();
+        log::info!("Initialize repo at {:}", root.display());
+        // TODO: fetch and hard-reset to remote tracking branch
+        // TODO: log::info result of the fetch iff this changed the repo
+        Ok(Self {
+            repo: GitRepo::new(root)?,
+        })
     }
 
     pub async fn scan_documents(&self) -> Result<Vec<ArchivedDocument>> {
-        let mut documents = Vec::new();
-        for entry in WalkDir::new(&self.root).into_iter().filter_map(Result::ok) {
-            let path = entry.path();
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
-                continue;
-            }
-
-            if let Some(document) = self.read_document(path).await? {
+        let mut documents = vec![];
+        for file_path in self.repo.ls_files("*.md").await? {
+            if let Some(document) = self.read_document(&file_path).await? {
                 documents.push(document);
             }
         }
         Ok(documents)
     }
 
-    pub async fn write_document(&self, node: &DocumentNode) -> Result<()> {
-        let relative_path = node.archive_path.clone();
+    pub async fn write_document(&mut self, node: &DocumentNode) -> Result<()> {
+        let rel_path = node.archive_path.clone();
         let body = node
             .markdown
             .as_ref()
             .context("missing markdown body for document write")?;
         let rendered = render_document(node.title.as_deref(), &node.url, body);
-        let path = self.root.join(&relative_path);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .await
-                .context("failed to create archive directories")?;
-        }
-        fs::write(&path, rendered)
-            .await
-            .with_context(|| format!("failed to write {}", path.display()))
-            ?;
-        self.commit_and_push(&relative_path, format!("archive update: {}", node.url))
+        self.repo.write_file(&rel_path, &rendered).await?;
+        self.repo
+            .commit_and_push(&format!("archive update: {}", node.url))
             .await
     }
 
-    pub async fn delete_document(&self, path: &str) -> Result<()> {
-        let relative_path = path.to_string();
-        let path = self.root.join(&relative_path);
-        let deleted = match fs::remove_file(&path).await {
-            Ok(()) => true,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-            Err(err) => return Err(err).with_context(|| format!("failed to delete {}", path.display())),
-        };
-        if deleted {
-            self.commit_and_push(&relative_path, format!("archive delete: {}", relative_path))
+    pub async fn delete_document(&mut self, rel_path: impl AsRef<Path>) -> Result<()> {
+        let rel_path = rel_path.as_ref();
+        if self.repo.remove_file(rel_path).await? {
+            self.repo
+                .commit_and_push(&format!("archive delete: {}", rel_path.display()))
                 .await
         } else {
             Ok(())
         }
     }
 
-    async fn read_document(&self, path: &Path) -> Result<Option<ArchivedDocument>> {
-        let raw = fs::read_to_string(path)
-            .await
-            .with_context(|| format!("failed to read {}", path.display()))?;
+    async fn read_document(&self, path: impl AsRef<Path>) -> Result<Option<ArchivedDocument>> {
+        let raw = self.repo.read_file(path).await?;
         Ok(parse_document(&raw))
-    }
-
-    async fn commit_and_push(&self, relative_path: &str, message: String) -> Result<()> {
-        self.ensure_up_to_date().await?;
-        self.run_git_ok(["add", "-A", "--", relative_path])
-            .await?;
-
-        let diff = self.run_git(["diff", "--cached", "--quiet", "--", relative_path]).await?;
-        match diff.status.code() {
-            Some(0) => return Ok(()),
-            Some(1) => {}
-            _ => return Err(git_error("git diff --cached --quiet", diff)),
-        }
-
-        self.run_git_ok(["-c", "commit.gpgsign=false", "commit", "--quiet", "-m", &message])
-            .await?;
-        self.run_git_ok(["push", "--quiet"])
-            .await?;
-        info!("committed and pushed {}", relative_path);
-        Ok(())
-    }
-
-    async fn ensure_up_to_date(&self) -> Result<()> {
-        self.run_git_ok(["fetch", "--quiet"]).await?;
-        let merge = self.run_git(["merge", "--ff-only", "--quiet", "@{u}"]).await?;
-        if merge.status.success() {
-            Ok(())
-        } else {
-            Err(git_error("git merge --ff-only --quiet @{u}", merge))
-        }
-    }
-
-    async fn run_git<const N: usize>(&self, args: [&str; N]) -> Result<Output> {
-        Command::new("git")
-            .arg("-C")
-            .arg(&self.root)
-            .args(args)
-            .output()
-            .await
-            .with_context(|| format!("failed to run git in {}", self.root.display()))
-    }
-
-    async fn run_git_ok<const N: usize>(&self, args: [&str; N]) -> Result<()> {
-        let output = self.run_git(args).await?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(git_error("git command", output))
-        }
     }
 }
 
@@ -225,12 +161,18 @@ mod tests {
     #[tokio::test]
     async fn write_document_commits_and_pushes_each_change() -> Result<()> {
         let (repo, remote) = setup_repo()?;
-        let archive = ArchiveRepo::new(&repo);
+        let mut archive = ArchiveRepo::new(&repo)?;
 
-        archive.write_document(&sample_node("# Pad\n\nFirst\n")).await.unwrap();
+        archive
+            .write_document(&sample_node("# Pad\n\nFirst\n"))
+            .await
+            .unwrap();
         assert_eq!(commit_count(&remote, "main"), 2);
 
-        archive.write_document(&sample_node("# Pad\n\nSecond\n")).await.unwrap();
+        archive
+            .write_document(&sample_node("# Pad\n\nSecond\n"))
+            .await
+            .unwrap();
         assert_eq!(commit_count(&remote, "main"), 3);
 
         Ok(())
@@ -239,9 +181,12 @@ mod tests {
     #[tokio::test]
     async fn delete_document_commits_and_pushes_removals() -> Result<()> {
         let (repo, remote) = setup_repo()?;
-        let archive = ArchiveRepo::new(&repo);
+        let mut archive = ArchiveRepo::new(&repo)?;
 
-        archive.write_document(&sample_node("# Pad\n\nFirst\n")).await.unwrap();
+        archive
+            .write_document(&sample_node("# Pad\n\nFirst\n"))
+            .await
+            .unwrap();
         assert_eq!(commit_count(&remote, "main"), 2);
 
         archive.delete_document("pads/pad.md").await.unwrap();
@@ -357,4 +302,135 @@ pub struct DocumentSnapshot {
     pub title: Option<String>,
     pub markdown: String,
     pub links: Vec<Url>,
+}
+
+#[derive(Debug)]
+pub struct GitRepo(PathBuf);
+
+impl GitRepo {
+    pub fn new(root: impl AsRef<Path>) -> Result<Self> {
+        let root = root.as_ref().to_path_buf();
+        Ok(GitRepo(root))
+    }
+
+    pub async fn commit_and_push(&mut self, message: &str) -> Result<()> {
+        self.unchecked_run_git_ok("git add -A", ["add", "-A"])
+            .await?;
+
+        let diff = self
+            .unchecked_run_git(["diff", "--cached", "--quiet"])
+            .await?;
+        match diff.status.code() {
+            Some(0) => return Ok(()),
+            Some(1) => {}
+            _ => return Err(git_error("git diff --cached --quiet", diff)),
+        }
+
+        self.commit(message).await?;
+        self.push().await
+    }
+
+    pub async fn commit(&mut self, message: &str) -> Result<()> {
+        self.unchecked_run_git_ok(
+            "git commit",
+            [
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "--message",
+                message,
+            ],
+        )
+        .await
+        .context("Failed to commit to git repo")
+        .map(|_| ())
+    }
+
+    pub async fn fetch(&mut self) -> Result<()> {
+        self.unchecked_run_git_ok("git fetch", ["fetch", "--quiet"])
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn push(&mut self) -> Result<()> {
+        self.unchecked_run_git_ok("git push", ["push", "--quiet"])
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn read_file(&self, rel_path: impl AsRef<Path>) -> Result<String> {
+        Ok(fs::read_to_string(self.0.join(rel_path)).await?)
+    }
+
+    pub async fn write_file(
+        &mut self,
+        rel_path: impl AsRef<Path>,
+        contents: impl AsRef<[u8]>,
+    ) -> Result<()> {
+        let path = self.0.join(rel_path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .await
+                .context("failed to create archive directory")?;
+        }
+
+        Ok(fs::write(path, contents).await?)
+    }
+
+    pub async fn remove_file(&mut self, rel_path: impl AsRef<Path>) -> Result<bool> {
+        let rel_path = rel_path.as_ref();
+        match fs::remove_file(self.0.join(rel_path)).await {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => {
+                Err(err).with_context(|| format!("failed to delete {}", rel_path.display()))
+            }
+        }
+    }
+
+    pub async fn ls_files(&self, pathspec: &str) -> Result<Vec<PathBuf>> {
+        let ls_files = self
+            .unchecked_run_git_ok("ls-files", ["ls-files", pathspec])
+            .await?;
+        let files: Vec<_> = String::from_utf8(ls_files.stdout)?
+            .lines()
+            .map(PathBuf::from)
+            .collect();
+        Ok(files)
+    }
+
+    async fn unchecked_run_git<const N: usize>(&self, args: [&str; N]) -> Result<Output> {
+        let root = &self.0;
+        Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .await
+            .with_context(|| format!("failed to run git in {}", root.display()))
+    }
+
+    async fn unchecked_run_git_ok<const N: usize>(
+        &self,
+        operation: &str,
+        args: [&str; N],
+    ) -> Result<Output> {
+        let output = self.unchecked_run_git(args).await?;
+        if output.status.success() {
+            Ok(output)
+        } else {
+            Err(Self::git_error(operation, &output))
+        }
+    }
+
+    pub fn git_error(operation: &str, output: &Output) -> anyhow::Error {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::anyhow!(
+            "{} failed with {}: {}",
+            operation,
+            output.status,
+            stderr.trim()
+        )
+    }
 }
