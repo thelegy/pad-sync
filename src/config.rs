@@ -137,21 +137,14 @@ fn default_max_backoff_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use tempfile::tempdir;
     use tokio::fs;
 
     #[tokio::test]
-    async fn loads_workspace_files() {
-        let base = std::env::temp_dir().join(format!(
-            "pad-sync-config-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&base).await.unwrap();
+    async fn loads_workspace_files() -> Result<()> {
+        let base = tempdir()?;
         fs::write(
-            base.join("platforms.toml"),
+            base.path().join("platforms.toml"),
             r#"
 [[platforms]]
 name = "example"
@@ -163,7 +156,7 @@ archive_root = "example"
         .await
         .unwrap();
         fs::write(
-            base.join("roots.toml"),
+            base.path().join("roots.toml"),
             r#"
 [[roots]]
 url = "https://example.invalid/root"
@@ -181,5 +174,6 @@ platform = "example"
                 .platform_for_url(&url::Url::parse("https://example.invalid/root").unwrap())
                 .is_some()
         );
+        Ok(())
     }
 }

@@ -151,20 +151,11 @@ fn git_error(command: &str, output: Output) -> anyhow::Error {
 mod tests {
     use super::*;
     use crate::graph::DocumentNode;
-    use std::path::PathBuf;
     use std::process::Command as StdCommand;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use tempfile::{TempDir, tempdir};
     use url::Url;
 
-    fn unique_dir(name: &str) -> PathBuf {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system time")
-            .as_nanos();
-        std::env::temp_dir().join(format!("pad-sync-{}-{}-{}", name, std::process::id(), stamp))
-    }
-
-    fn git(cwd: &Path, args: &[&str]) {
+    fn git(cwd: impl AsRef<Path>, args: &[&str]) {
         let status = StdCommand::new("git")
             .current_dir(cwd)
             .args(args)
@@ -173,7 +164,7 @@ mod tests {
         assert!(status.success(), "git {:?} failed", args);
     }
 
-    fn commit_count(repo: &Path, branch: &str) -> usize {
+    fn commit_count(repo: impl AsRef<Path>, branch: &str) -> usize {
         let output = StdCommand::new("git")
             .current_dir(repo)
             .args(["rev-list", "--count", branch])
@@ -207,27 +198,33 @@ mod tests {
         }
     }
 
-    fn setup_repo() -> (PathBuf, PathBuf) {
-        let remote = unique_dir("remote");
-        let repo = unique_dir("repo");
+    fn setup_repo() -> Result<(TempDir, TempDir)> {
+        let remote = tempdir()?;
+        let repo = tempdir()?;
         std::fs::create_dir_all(&remote).expect("remote dir");
         std::fs::create_dir_all(&repo).expect("repo dir");
         git(&remote, &["init", "--bare"]);
         git(&repo, &["init"]);
         git(&repo, &["config", "user.name", "pad-sync"]);
         git(&repo, &["config", "user.email", "pad-sync@example.invalid"]);
-        std::fs::write(repo.join(".gitignore"), "\n").expect("gitignore");
+        std::fs::write(repo.path().join(".gitignore"), "\n").expect("gitignore");
         git(&repo, &["add", ".gitignore"]);
-        git(&repo, &["-c", "commit.gpgsign=false", "commit", "-m", "initial"]);
+        git(
+            &repo,
+            &["-c", "commit.gpgsign=false", "commit", "-m", "initial"],
+        );
         git(&repo, &["branch", "-M", "main"]);
-        git(&repo, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        git(
+            &repo,
+            &["remote", "add", "origin", remote.path().to_str().unwrap()],
+        );
         git(&repo, &["push", "-u", "origin", "main"]);
-        (repo, remote)
+        Ok((repo, remote))
     }
 
     #[tokio::test]
-    async fn write_document_commits_and_pushes_each_change() {
-        let (repo, remote) = setup_repo();
+    async fn write_document_commits_and_pushes_each_change() -> Result<()> {
+        let (repo, remote) = setup_repo()?;
         let archive = ArchiveRepo::new(&repo);
 
         archive.write_document(&sample_node("# Pad\n\nFirst\n")).await.unwrap();
@@ -235,11 +232,13 @@ mod tests {
 
         archive.write_document(&sample_node("# Pad\n\nSecond\n")).await.unwrap();
         assert_eq!(commit_count(&remote, "main"), 3);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn delete_document_commits_and_pushes_removals() {
-        let (repo, remote) = setup_repo();
+    async fn delete_document_commits_and_pushes_removals() -> Result<()> {
+        let (repo, remote) = setup_repo()?;
         let archive = ArchiveRepo::new(&repo);
 
         archive.write_document(&sample_node("# Pad\n\nFirst\n")).await.unwrap();
@@ -247,6 +246,8 @@ mod tests {
 
         archive.delete_document("pads/pad.md").await.unwrap();
         assert_eq!(commit_count(&remote, "main"), 3);
+
+        Ok(())
     }
 }
 
