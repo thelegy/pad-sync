@@ -1,8 +1,6 @@
-use std::collections::HashMap;
-
-use crate::config::Platform;
 use crate::git_store::Frontmatter;
 use anyhow::{Result, anyhow};
+use std::{collections::HashMap, sync::Arc};
 use url::Url;
 
 pub mod etherpad;
@@ -22,11 +20,16 @@ pub trait PadBackend: Send + Sync {
     async fn fetch(&self, url: &Url) -> Result<(Frontmatter, String)>;
 }
 
+#[derive(Debug)]
 pub enum PadBackendKind {
     Etherpad(etherpad::EtherpadBackend),
 }
 impl PadBackendKind {
-    pub async fn fetch_legacy(&self, _platform: &Platform, url: &Url) -> Result<FetchSnapshot> {
+    pub async fn fetch_legacy(
+        &self,
+        _platform: &crate::legacy::config::Platform,
+        url: &Url,
+    ) -> Result<FetchSnapshot> {
         let (frontmatter, content) = self.fetch(url).await?;
         let links = self.parse_links(url, &content)?;
         Ok(FetchSnapshot {
@@ -56,7 +59,8 @@ impl PadBackend for PadBackendKind {
     }
 }
 
-pub struct BackendRegistry(HashMap<&'static str, PadBackendKind>);
+#[derive(Debug)]
+pub struct BackendRegistry(HashMap<&'static str, Arc<PadBackendKind>>);
 
 impl BackendRegistry {
     pub fn new() -> Self {
@@ -67,12 +71,13 @@ impl BackendRegistry {
     }
 
     fn register(&mut self, backend: PadBackendKind) {
-        self.0.insert(backend.kind(), backend);
+        self.0.insert(backend.kind(), Arc::new(backend));
     }
 
-    pub fn backend_for_kind(&self, kind: &str) -> Result<&PadBackendKind> {
+    pub fn backend_for_kind(&self, kind: &str) -> Result<Arc<PadBackendKind>> {
         self.0
             .get(kind)
+            .map(Clone::clone)
             .ok_or_else(|| anyhow!("unsupported backend kind: {}", kind))
     }
 }

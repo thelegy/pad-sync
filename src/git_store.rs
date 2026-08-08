@@ -1,35 +1,114 @@
-use crate::graph::DocumentNode;
-use anyhow::{Context, Result};
-use regex::Regex;
+use crate::backends::{BackendRegistry, PadBackend, PadBackendKind};
+use anyhow::{Context, Result, anyhow};
+use regex::RegexSet;
 use serde::{Deserialize, Serialize};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process::Output;
+use std::sync::Arc;
 use tokio::fs;
 use tokio::process::Command;
+use tokio::sync::OnceCell;
 use url::Url;
 
-#[derive(Debug)]
-pub struct ArchiveRepo {
-    pub repo: GitRepo,
-}
-
-#[derive(Debug, Clone)]
-pub struct ArchivedDocument {
-    pub url: Url,
-    pub title: Option<String>,
-    pub markdown: String,
-    pub links: Vec<Url>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct RootConfig {
     pub url: Url,
     pub platform: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct RootsFile {
     roots: Vec<RootConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlatformInfo {
+    pub name: String,
+    #[serde(rename = "match")]
+    //#[serde(with = "serde_regex")]
+    pub match_regex: String,
+    pub archive_root: String,
+    // #[serde(default = "default_poll_interval_secs")]
+    // pub poll_interval_secs: u64,
+    // #[serde(default = "default_domain_gap_secs")]
+    // pub domain_gap_secs: u64,
+    // #[serde(default = "default_max_backoff_secs")]
+    // pub max_backoff_secs: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlatformConfig {
+    pub kind: String,
+    #[serde(flatten)]
+    pub info: PlatformInfo,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlatformsFile {
+    platforms: Vec<PlatformConfig>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Platform {
+    pub kind: Arc<PadBackendKind>,
+    pub info: PlatformInfo,
+}
+impl Platform {
+    pub fn new(registry: &BackendRegistry, config: PlatformConfig) -> Result<Self> {
+        let kind = registry.backend_for_kind(&config.kind)?;
+        let info = config.info;
+        Ok(Platform { kind, info })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Platforms {
+    platforms: Arc<[Platform]>,
+    regexes: RegexSet,
+}
+impl DerefMut for Platforms {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.platforms
+    }
+}
+impl Deref for Platforms {
+    type Target = Arc<[Platform]>;
+    fn deref(&self) -> &Self::Target {
+        &self.platforms
+    }
+}
+impl Platforms {
+    pub fn new(platforms: Arc<[Platform]>) -> Result<Self> {
+        let regexes = platforms.iter().map(|x| &x.info.match_regex);
+        let regexes = RegexSet::new(regexes)?;
+        Ok(Self { platforms, regexes })
+    }
+    pub fn platform_for_url(&self, url: &Url) -> Result<Option<&Platform>> {
+        let matches: Vec<_> = self.regexes.matches(url.as_str()).iter().collect();
+        let index_to_platform = |idx: &usize| {
+            self.platforms
+                .get(*idx)
+                .ok_or_else(|| anyhow!("Failed to find Platform for matched regex"))
+        };
+
+        Ok(match matches.as_slice() {
+            [] => {
+                log::warn!("Url {} matches no platform", url);
+                None
+            }
+            [idx] => Some(index_to_platform(idx)?),
+            idxes => {
+                let platforms = idxes
+                    .iter()
+                    .map(index_to_platform)
+                    .map(|result| result.map(|platform| &platform.info.name))
+                    .collect::<Result<Vec<_>>>()?;
+                log::warn!("Url {} matches multiple platforms: {:?}", url, platforms);
+                None
+            }
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -39,26 +118,68 @@ pub struct Frontmatter {
     pub title: Option<String>,
 }
 
+#[derive(Debug)]
+pub struct ArchiveRepo {
+    pub repo: GitRepo,
+    pub registry: Arc<BackendRegistry>,
+    roots: OnceCell<Vec<RootConfig>>,
+    platforms: OnceCell<Platforms>,
+}
+
 impl ArchiveRepo {
     pub async fn new(root: impl AsRef<Path>) -> Result<Self> {
         let mut repo = GitRepo::new(root)?;
         repo.hard_reset_to_upstream().await?;
-        Ok(Self { repo })
+        Ok(Self {
+            repo,
+            registry: Arc::default(),
+            roots: OnceCell::new(),
+            platforms: OnceCell::new(),
+        })
     }
 
-    pub async fn get_roots(&self) -> Result<Vec<RootConfig>> {
-        let file_contents = self.repo.read_file("roots.toml").await?;
-        let toml: RootsFile = toml::from_str(&file_contents)?;
-        Ok(toml.roots)
+    pub async fn roots(&self) -> Result<&Vec<RootConfig>> {
+        self.roots
+            .get_or_try_init(async || {
+                let file_contents = self.repo.read_file("roots.toml").await?;
+                let toml: RootsFile = toml::from_str(&file_contents)?;
+                Ok(toml.roots)
+            })
+            .await
     }
 
-    pub async fn read_document2(&self, rel_path: impl AsRef<Path>) -> Result<()> {
+    pub async fn platforms(&self) -> Result<&Platforms> {
+        self.platforms
+            .get_or_try_init(async || {
+                let file_contents = self.repo.read_file("platforms.toml").await?;
+                let toml: PlatformsFile = toml::from_str(&file_contents)?;
+                let platforms = toml
+                    .platforms
+                    .into_iter()
+                    .map(|config| Platform::new(&self.registry, config))
+                    .collect::<Result<_>>()?;
+                Platforms::new(platforms)
+            })
+            .await
+    }
+
+    pub async fn read_document2(
+        &self,
+        rel_path: impl AsRef<Path>,
+    ) -> Result<(Frontmatter, Option<Vec<Url>>)> {
         let raw = self.repo.read_file(rel_path).await?;
-        let (metadata, rest): (Frontmatter, _) = markdown_frontmatter::parse(&raw)?;
-        todo!()
+        let (metadata, content): (Frontmatter, _) = markdown_frontmatter::parse(&raw)?;
+        let url = &metadata.url;
+        let links = self
+            .platforms()
+            .await?
+            .platform_for_url(url)?
+            .map(|platform| platform.kind.parse_links(url, content))
+            .transpose()?;
+        Ok((metadata, links))
     }
 
-    pub async fn scan_documents(&self) -> Result<Vec<ArchivedDocument>> {
+    pub async fn scan_documents(&self) -> Result<Vec<crate::legacy::git_store::ArchivedDocument>> {
         let mut documents = vec![];
         for file_path in self.repo.ls_files("*.md").await? {
             if let Some(document) = self.read_document(&file_path).await? {
@@ -68,13 +189,17 @@ impl ArchiveRepo {
         Ok(documents)
     }
 
-    pub async fn write_document(&mut self, node: &DocumentNode) -> Result<()> {
+    pub async fn write_document(
+        &mut self,
+        node: &crate::legacy::graph::DocumentNode,
+    ) -> Result<()> {
         let rel_path = node.archive_path.clone();
         let body = node
             .markdown
             .as_ref()
             .context("missing markdown body for document write")?;
-        let rendered = render_document(node.title.as_deref(), &node.url, body);
+        let rendered =
+            crate::legacy::git_store::render_document(node.title.as_deref(), &node.url, body);
         self.repo.write_file(&rel_path, &rendered).await?;
         self.repo
             .commit_and_push(&format!("archive update: {}", node.url))
@@ -92,9 +217,12 @@ impl ArchiveRepo {
         }
     }
 
-    async fn read_document(&self, rel_path: impl AsRef<Path>) -> Result<Option<ArchivedDocument>> {
+    async fn read_document(
+        &self,
+        rel_path: impl AsRef<Path>,
+    ) -> Result<Option<crate::legacy::git_store::ArchivedDocument>> {
         let raw = self.repo.read_file(rel_path).await?;
-        Ok(parse_document(&raw))
+        Ok(crate::legacy::git_store::parse_document(&raw))
     }
 }
 
@@ -106,27 +234,21 @@ fn git_error(command: &str, output: Output) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graph::DocumentNode;
-    use std::process::Command as StdCommand;
     use tempfile::{TempDir, tempdir};
     use url::Url;
 
-    fn git(cwd: impl AsRef<Path>, args: &[&str]) {
-        let status = StdCommand::new("git")
+    fn git(cwd: impl AsRef<Path>, args: &[&str]) -> std::process::Output {
+        let output = std::process::Command::new("git")
             .current_dir(cwd)
             .args(args)
-            .status()
+            .output()
             .expect("git command");
-        assert!(status.success(), "git {:?} failed", args);
+        assert!(output.status.success(), "git {:?} failed", args);
+        output
     }
 
     fn commit_count(repo: impl AsRef<Path>, branch: &str) -> usize {
-        let output = StdCommand::new("git")
-            .current_dir(repo)
-            .args(["rev-list", "--count", branch])
-            .output()
-            .expect("git rev-list");
-        assert!(output.status.success(), "git rev-list failed");
+        let output = git(repo, &["rev-list", "--count", branch]);
         String::from_utf8(output.stdout)
             .expect("utf8")
             .trim()
@@ -134,8 +256,8 @@ mod tests {
             .expect("count")
     }
 
-    fn sample_node(markdown: &str) -> DocumentNode {
-        DocumentNode {
+    fn sample_node(markdown: &str) -> crate::legacy::graph::DocumentNode {
+        crate::legacy::graph::DocumentNode {
             url: Url::parse("https://example.invalid/pad").unwrap(),
             platform: "etherpad".to_string(),
             archive_path: "pads/pad.md".to_string(),
@@ -221,10 +343,34 @@ platform = "example"
         )
         .await?;
 
-        println!("Archive: {}", archive.path().display());
-
-        let roots = archive.get_roots().await?;
+        let roots = archive.roots().await?;
         assert_eq!(roots.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn load_platforms() -> Result<()> {
+        let archive = TestArchiveRepo::new().await?;
+
+        fs::write(
+            archive.path().join("platforms.toml"),
+            r#"
+[[platforms]]
+name = "example"
+kind = "etherpad"
+match = '^https?://example\.invalid/.*$'
+archive_root = "example"
+"#,
+        )
+        .await?;
+
+        let platforms = archive.platforms().await?;
+        assert_eq!(platforms.len(), 1);
+        assert!(
+            platforms
+                .platform_for_url(&url::Url::parse("https://example.invalid/root")?)?
+                .is_some()
+        );
         Ok(())
     }
 
@@ -262,114 +408,6 @@ platform = "example"
 
         Ok(())
     }
-}
-
-fn render_document(title: Option<&str>, url: &Url, body: &str) -> String {
-    let mut rendered = String::new();
-    rendered.push_str("---\n");
-    rendered.push_str("source_url: \"");
-    rendered.push_str(url.as_str());
-    rendered.push_str("\"\n");
-    if let Some(title) = title {
-        rendered.push_str("title: \"");
-        rendered.push_str(&escape_frontmatter_value(title));
-        rendered.push_str("\"\n");
-    }
-    rendered.push_str("---\n\n");
-    rendered.push_str(body);
-    if !body.ends_with('\n') {
-        rendered.push('\n');
-    }
-    rendered
-}
-
-fn parse_document(raw: &str) -> Option<ArchivedDocument> {
-    let (frontmatter, body) = split_frontmatter(raw)?;
-    let mut source_url = None;
-    let mut title = None;
-    for line in frontmatter.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("source_url:") {
-            source_url = parse_quoted(rest.trim());
-        } else if let Some(rest) = line.strip_prefix("title:") {
-            title = parse_quoted(rest.trim());
-        }
-    }
-    let url = Url::parse(source_url?.as_str()).ok()?;
-    let links = extract_links(body, &url);
-    let title = title.or_else(|| first_heading(body));
-    Some(ArchivedDocument {
-        url,
-        title,
-        markdown: body.to_string(),
-        links,
-    })
-}
-
-fn split_frontmatter(raw: &str) -> Option<(&str, &str)> {
-    let mut lines = raw.lines();
-    if lines.next()?.trim() != "---" {
-        return None;
-    }
-
-    let mut frontmatter_end = None;
-    let mut offset = 0usize;
-    for (index, line) in raw.lines().enumerate().skip(1) {
-        offset += line.len() + 1;
-        if line.trim() == "---" {
-            frontmatter_end = Some(offset);
-            break;
-        }
-        if index > 1024 {
-            break;
-        }
-    }
-
-    let end = frontmatter_end?;
-    let body = raw[end..].trim_start_matches(['\n', '\r']).trim_start();
-    let frontmatter = raw.split_once("---\n")?.1.split_once("\n---\n")?.0;
-    Some((frontmatter, body))
-}
-
-fn parse_quoted(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let stripped = trimmed.strip_prefix('"')?.strip_suffix('"')?;
-    Some(stripped.replace("\\\"", "\"").replace("\\\\", "\\"))
-}
-
-fn escape_frontmatter_value(raw: &str) -> String {
-    raw.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-fn first_heading(body: &str) -> Option<String> {
-    body.lines().map(str::trim).find_map(|line| {
-        line.strip_prefix("# ")
-            .map(|title| title.trim().to_string())
-    })
-}
-
-fn extract_links(markdown: &str, base: &Url) -> Vec<Url> {
-    let link_regex = Regex::new(r"\[[^\]]+\]\(([^\)\s]+)\)").expect("valid regex");
-    let mut links = Vec::new();
-    for captures in link_regex.captures_iter(markdown) {
-        if let Some(raw) = captures.get(1) {
-            let raw = raw.as_str().trim_matches('"');
-            if let Ok(link) = base.join(raw) {
-                links.push(link);
-            }
-        }
-    }
-    links.sort();
-    links.dedup();
-    links
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DocumentSnapshot {
-    pub url: Url,
-    pub title: Option<String>,
-    pub markdown: String,
-    pub links: Vec<Url>,
 }
 
 #[derive(Debug)]

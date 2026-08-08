@@ -1,17 +1,12 @@
 use crate::backends::BackendRegistry;
-use crate::config::WorkspaceConfig;
 use crate::git_store::ArchiveRepo;
-use crate::graph::GraphStore;
-use crate::scheduler::Scheduler;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use futures::stream::{self, StreamExt};
 use log::{info, warn};
-use std::{
-    path::PathBuf,
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::{signal, sync::RwLock};
 
 #[derive(Debug, Parser)]
@@ -60,7 +55,7 @@ pub async fn run() -> Result<()> {
             Ok(())
         }
         Command::Validate => {
-            let workspace = WorkspaceConfig::load(&cli.archive_repo).await?;
+            let workspace = crate::legacy::config::WorkspaceConfig::load(&cli.archive_repo).await?;
             info!("loaded {} platforms", workspace.platforms.len(),);
             Ok(())
         }
@@ -86,26 +81,26 @@ pub async fn run() -> Result<()> {
 }
 
 struct AppContext {
-    workspace: WorkspaceConfig,
+    workspace: crate::legacy::config::WorkspaceConfig,
     repo: RwLock<ArchiveRepo>,
     repo_path: Arc<PathBuf>,
     backend_registry: Arc<BackendRegistry>,
-    graph: GraphStore,
+    graph: crate::legacy::graph::GraphStore,
 }
 
 impl AppContext {
     async fn load(repo_root: PathBuf) -> Result<Self> {
         let repo = ArchiveRepo::new(&repo_root).await?;
-        let roots = repo.get_roots().await?;
+        let roots = repo.roots().await?.clone();
         let repo = RwLock::new(repo);
-        let workspace = WorkspaceConfig::load(&repo_root).await?;
+        let workspace = crate::legacy::config::WorkspaceConfig::load(&repo_root).await?;
         let scanned = repo.write().await.scan_documents().await?;
         let now = unix_now();
-        let graph = GraphStore::default().seed_from_workspace(
+        let graph = crate::legacy::graph::GraphStore::default().seed_from_workspace(
             &workspace,
             &roots,
             &repo_root,
-            crate::graph::ArchiveState::default(),
+            crate::legacy::graph::ArchiveState::default(),
             scanned,
             now,
         )?;
@@ -121,13 +116,13 @@ impl AppContext {
 
 async fn run_once(
     context: &AppContext,
-    graph: &mut GraphStore,
+    graph: &mut crate::legacy::graph::GraphStore,
     max_parallel_fetches: usize,
 ) -> Result<Duration> {
     let now = unix_now();
-    let batch = Scheduler::select_batch(graph, now, max_parallel_fetches);
+    let batch = crate::legacy::scheduler::Scheduler::select_batch(graph, now, max_parallel_fetches);
     if batch.is_empty() {
-        let sleep_for = Scheduler::sleep_duration(graph, now);
+        let sleep_for = crate::legacy::scheduler::Scheduler::sleep_duration(graph, now);
         return Ok(sleep_for);
     }
 
@@ -195,7 +190,9 @@ async fn run_once(
     for (url, _) in removed {
         graph.documents.remove(&url);
     }
-    Ok(Scheduler::sleep_duration(&graph, now))
+    Ok(crate::legacy::scheduler::Scheduler::sleep_duration(
+        graph, now,
+    ))
 }
 
 fn generate_completions(shell: CompletionShell) {

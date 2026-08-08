@@ -1,13 +1,13 @@
 use anyhow::{Context, Result, bail};
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
 };
 use tokio::fs;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Platform {
     pub name: String,
     pub kind: String,
@@ -23,7 +23,7 @@ pub struct Platform {
     pub max_backoff_secs: u64,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct PlatformsFile {
     pub platforms: Vec<Platform>,
 }

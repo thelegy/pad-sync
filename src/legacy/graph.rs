@@ -1,7 +1,5 @@
-use crate::{
-    config::{Platform, WorkspaceConfig},
-    git_store::RootConfig,
-};
+use crate::git_store::RootConfig;
+use crate::legacy::config::{Platform, WorkspaceConfig};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -70,7 +68,7 @@ impl GraphStore {
         roots: &[RootConfig],
         archive_root: &std::path::Path,
         state: ArchiveState,
-        scanned_documents: Vec<crate::git_store::ArchivedDocument>,
+        scanned_documents: Vec<crate::legacy::git_store::ArchivedDocument>,
         now: u64,
     ) -> Result<Self> {
         for domain in state.domains {
@@ -148,7 +146,7 @@ impl GraphStore {
         &mut self,
         workspace: &WorkspaceConfig,
         archive_root: &std::path::Path,
-        doc: crate::git_store::ArchivedDocument,
+        doc: crate::legacy::git_store::ArchivedDocument,
         now: u64,
     ) -> Result<()> {
         let platform = workspace.platform_for_url(&doc.url).ok_or_else(|| {
@@ -474,7 +472,7 @@ fn failure_delay(node: &DocumentNode) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Platform, WorkspaceConfig};
+    use crate::legacy::config::{Platform, WorkspaceConfig};
     use regex::Regex;
     use std::path::PathBuf;
 

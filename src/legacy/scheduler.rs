@@ -1,4 +1,4 @@
-use crate::graph::GraphStore;
+use crate::legacy::graph::GraphStore;
 use std::time::Duration;
 use url::Url;
 
