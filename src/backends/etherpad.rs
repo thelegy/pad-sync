@@ -1,5 +1,5 @@
 use super::PadBackend;
-use crate::git_store::Frontmatter;
+use crate::archive_repo::Frontmatter;
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde_json::Value;

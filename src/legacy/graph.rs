@@ -1,4 +1,4 @@
-use crate::git_store::RootConfig;
+use crate::archive_repo::RootConfig;
 use crate::legacy::config::{Platform, WorkspaceConfig};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};

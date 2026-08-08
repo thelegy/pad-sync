@@ -1,0 +1,149 @@
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use tokio::fs;
+use tokio::process::Command;
+
+#[derive(Debug)]
+pub struct GitRepo(PathBuf);
+
+impl GitRepo {
+    pub fn new(root: impl AsRef<Path>) -> Result<Self> {
+        let root = root.as_ref().to_path_buf();
+        Ok(GitRepo(root))
+    }
+
+    pub async fn commit_and_push(&mut self, message: &str) -> Result<()> {
+        self.unchecked_run_git_ok("git add -A", ["add", "-A"])
+            .await?;
+
+        let diff = self
+            .unchecked_run_git(["diff", "--cached", "--quiet"])
+            .await?;
+        match diff.status.code() {
+            Some(0) => return Ok(()),
+            Some(1) => {}
+            _ => return Err(git_error("git diff --cached --quiet", diff)),
+        }
+
+        self.commit(message).await?;
+        self.push().await
+    }
+
+    pub async fn commit(&mut self, message: &str) -> Result<()> {
+        self.unchecked_run_git_ok(
+            "git commit",
+            [
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "--message",
+                message,
+            ],
+        )
+        .await
+        .context("Failed to commit to git repo")
+        .map(|_| ())
+    }
+
+    pub async fn fetch(&mut self) -> Result<()> {
+        self.unchecked_run_git_ok("git fetch", ["fetch", "--quiet"])
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn hard_reset_to_upstream(&mut self) -> Result<()> {
+        self.fetch().await?;
+
+        self.unchecked_run_git_ok("git reset", ["reset", "--quiet", "--hard", "@{upstream}"])
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn push(&mut self) -> Result<()> {
+        self.unchecked_run_git_ok("git push", ["push", "--quiet"])
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn read_file(&self, rel_path: impl AsRef<Path>) -> Result<String> {
+        Ok(fs::read_to_string(self.0.join(rel_path)).await?)
+    }
+
+    pub async fn write_file(
+        &mut self,
+        rel_path: impl AsRef<Path>,
+        contents: impl AsRef<[u8]>,
+    ) -> Result<()> {
+        let path = self.0.join(rel_path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .await
+                .context("failed to create archive directory")?;
+        }
+
+        Ok(fs::write(path, contents).await?)
+    }
+
+    pub async fn remove_file(&mut self, rel_path: impl AsRef<Path>) -> Result<bool> {
+        let rel_path = rel_path.as_ref();
+        match fs::remove_file(self.0.join(rel_path)).await {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => {
+                Err(err).with_context(|| format!("failed to delete {}", rel_path.display()))
+            }
+        }
+    }
+
+    pub async fn ls_files(&self, pathspec: &str) -> Result<Vec<PathBuf>> {
+        let ls_files = self
+            .unchecked_run_git_ok("ls-files", ["ls-files", pathspec])
+            .await?;
+        let files: Vec<_> = String::from_utf8(ls_files.stdout)?
+            .lines()
+            .map(PathBuf::from)
+            .collect();
+        Ok(files)
+    }
+
+    async fn unchecked_run_git<const N: usize>(&self, args: [&str; N]) -> Result<Output> {
+        let root = &self.0;
+        Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .await
+            .with_context(|| format!("failed to run git in {}", root.display()))
+    }
+
+    async fn unchecked_run_git_ok<const N: usize>(
+        &self,
+        operation: &str,
+        args: [&str; N],
+    ) -> Result<Output> {
+        let output = self.unchecked_run_git(args).await?;
+        if output.status.success() {
+            Ok(output)
+        } else {
+            Err(Self::git_error(operation, &output))
+        }
+    }
+
+    pub fn git_error(operation: &str, output: &Output) -> anyhow::Error {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::anyhow!(
+            "{} failed with {}: {}",
+            operation,
+            output.status,
+            stderr.trim()
+        )
+    }
+}
+
+fn git_error(command: &str, output: Output) -> anyhow::Error {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    anyhow::anyhow!("{} failed: {}", command, stderr.trim())
+}

@@ -1,5 +1,6 @@
+use crate::archive_repo::ArchiveRepo;
 use crate::backends::BackendRegistry;
-use crate::git_store::ArchiveRepo;
+use crate::bootstrap::bootstrap;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use futures::stream::{self, StreamExt};
@@ -28,8 +29,6 @@ pub struct Cli {
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     Serve,
-    Once,
-    Validate,
     Completions {
         #[arg(value_enum)]
         shell: CompletionShell,
@@ -54,18 +53,9 @@ pub async fn run() -> Result<()> {
             generate_completions(shell);
             Ok(())
         }
-        Command::Validate => {
-            let workspace = crate::legacy::config::WorkspaceConfig::load(&cli.archive_repo).await?;
-            info!("loaded {} platforms", workspace.platforms.len(),);
-            Ok(())
-        }
-        Command::Once => {
-            let context = AppContext::load(cli.archive_repo).await?;
-            let mut graph = context.graph.clone();
-            let _ = run_once(&context, &mut graph, cli.max_parallel_fetches).await?;
-            Ok(())
-        }
         Command::Serve => {
+            let _ = bootstrap(&cli.archive_repo).await?;
+            todo!();
             let context = AppContext::load(cli.archive_repo).await?;
             let mut graph = context.graph.clone();
             loop {

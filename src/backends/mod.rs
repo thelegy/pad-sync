@@ -1,4 +1,4 @@
-use crate::git_store::Frontmatter;
+use crate::archive_repo::Frontmatter;
 use anyhow::{Result, anyhow};
 use std::{collections::HashMap, sync::Arc};
 use url::Url;
@@ -25,7 +25,7 @@ pub enum PadBackendKind {
     Etherpad(etherpad::EtherpadBackend),
 }
 impl PadBackendKind {
-    pub async fn fetch_legacy(
+    pub(crate) async fn fetch_legacy(
         &self,
         _platform: &crate::legacy::config::Platform,
         url: &Url,
