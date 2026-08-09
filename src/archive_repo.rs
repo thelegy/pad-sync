@@ -83,7 +83,7 @@ impl ArchiveRepo {
             .platforms()
             .await?
             .platform_for_url(url)?
-            .map(|platform| platform.kind.parse_links(url, content))
+            .map(|platform| platform.backend.parse_links(url, content))
             .transpose()?;
         Ok((metadata, links))
     }

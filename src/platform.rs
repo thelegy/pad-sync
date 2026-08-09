@@ -1,4 +1,4 @@
-use crate::backends::{BackendRegistry, PadBackendKind};
+use crate::backends::{AnyPadBackend, BackendRegistry};
 use anyhow::{Result, anyhow};
 use regex::RegexSet;
 use serde::Deserialize;
@@ -10,7 +10,6 @@ use url::Url;
 pub struct PlatformInfo {
     pub name: String,
     #[serde(rename = "match")]
-    //#[serde(with = "serde_regex")]
     pub match_regex: String,
     pub archive_root: String,
     // #[serde(default = "default_poll_interval_secs")]
@@ -35,14 +34,14 @@ pub struct PlatformsFile {
 
 #[derive(Debug, Clone)]
 pub struct Platform {
-    pub kind: Arc<PadBackendKind>,
+    pub backend: Arc<AnyPadBackend>,
     pub info: PlatformInfo,
 }
 impl Platform {
     pub fn new(registry: &BackendRegistry, config: PlatformConfig) -> Result<Self> {
-        let kind = registry.backend_for_kind(&config.kind)?;
+        let backend = registry.backend_for_kind(&config.kind)?;
         let info = config.info;
-        Ok(Platform { kind, info })
+        Ok(Platform { backend, info })
     }
 }
 

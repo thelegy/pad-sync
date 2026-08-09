@@ -21,10 +21,10 @@ pub trait PadBackend: Send + Sync {
 }
 
 #[derive(Debug)]
-pub enum PadBackendKind {
+pub enum AnyPadBackend {
     Etherpad(etherpad::EtherpadBackend),
 }
-impl PadBackendKind {
+impl AnyPadBackend {
     pub(crate) async fn fetch_legacy(
         &self,
         _platform: &crate::legacy::config::Platform,
@@ -39,42 +39,42 @@ impl PadBackendKind {
         })
     }
 }
-impl PadBackend for PadBackendKind {
+impl PadBackend for AnyPadBackend {
     fn kind(&self) -> &'static str {
         match self {
-            PadBackendKind::Etherpad(backend) => backend.kind(),
+            AnyPadBackend::Etherpad(backend) => backend.kind(),
         }
     }
 
     fn parse_links(&self, url: &Url, content: &str) -> Result<Vec<Url>> {
         match self {
-            PadBackendKind::Etherpad(backend) => backend.parse_links(url, content),
+            AnyPadBackend::Etherpad(backend) => backend.parse_links(url, content),
         }
     }
 
     async fn fetch(&self, url: &Url) -> Result<(Frontmatter, String)> {
         match self {
-            PadBackendKind::Etherpad(backend) => backend.fetch(url).await,
+            AnyPadBackend::Etherpad(backend) => backend.fetch(url).await,
         }
     }
 }
 
 #[derive(Debug)]
-pub struct BackendRegistry(HashMap<&'static str, Arc<PadBackendKind>>);
+pub struct BackendRegistry(HashMap<&'static str, Arc<AnyPadBackend>>);
 
 impl BackendRegistry {
     pub fn new() -> Self {
-        use PadBackendKind as K;
+        use AnyPadBackend as K;
         let mut registry = Self(Default::default());
         registry.register(K::Etherpad(etherpad::EtherpadBackend::new()));
         registry
     }
 
-    fn register(&mut self, backend: PadBackendKind) {
+    fn register(&mut self, backend: AnyPadBackend) {
         self.0.insert(backend.kind(), Arc::new(backend));
     }
 
-    pub fn backend_for_kind(&self, kind: &str) -> Result<Arc<PadBackendKind>> {
+    pub fn backend_for_kind(&self, kind: &str) -> Result<Arc<AnyPadBackend>> {
         self.0
             .get(kind)
             .map(Clone::clone)
