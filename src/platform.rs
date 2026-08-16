@@ -1,9 +1,11 @@
 use crate::backends::{AnyPadBackend, BackendRegistry};
+use crate::supervisor::SupervisorHandle;
 use anyhow::{Result, anyhow};
 use regex::RegexSet;
 use serde::Deserialize;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
+use tokio::sync::mpsc;
 use url::Url;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -46,9 +48,16 @@ impl Platform {
 }
 
 #[derive(Debug, Clone)]
+pub enum Workload {
+    Add(Url),
+    Remove(Url),
+}
+
+#[derive(Debug)]
 pub struct Platforms {
     platforms: Arc<[Platform]>,
     regexes: RegexSet,
+    work_sender: mpsc::UnboundedSender<Workload>,
 }
 impl DerefMut for Platforms {
     fn deref_mut(&mut self) -> &mut Self::Target {
@@ -62,10 +71,47 @@ impl Deref for Platforms {
     }
 }
 impl Platforms {
-    pub fn new(platforms: Arc<[Platform]>) -> Result<Self> {
+    pub fn new(
+        supervisor: &SupervisorHandle,
+        registry: &BackendRegistry,
+        platform_configs: Vec<PlatformConfig>,
+    ) -> Result<Arc<Self>> {
+        let platforms: Arc<[_]> = platform_configs
+            .into_iter()
+            .map(|config| Platform::new(registry, config))
+            .collect::<Result<_>>()?;
         let regexes = platforms.iter().map(|x| &x.info.match_regex);
         let regexes = RegexSet::new(regexes)?;
-        Ok(Self { platforms, regexes })
+        let (work_sender, mut work_receiver) = mpsc::unbounded_channel();
+        let platforms = Arc::new(Self {
+            platforms,
+            regexes,
+            work_sender,
+        });
+
+        supervisor.spawn({
+            let _platforms = platforms.clone();
+            let supervisor = supervisor.clone();
+            async move {
+                while let Some(workload) = supervisor
+                    .token()
+                    .run_until_cancelled(work_receiver.recv())
+                    .await
+                {
+                    match workload {
+                        Some(Workload::Add(url)) => {
+                            log::info!("Add: {}", url);
+                        }
+                        Some(Workload::Remove(url)) => {
+                            log::info!("Remove: {}", url);
+                        }
+                        None => todo!(),
+                    }
+                }
+                Ok(())
+            }
+        })?;
+        Ok(platforms)
     }
     pub fn platform_for_url(&self, url: &Url) -> Result<Option<&Platform>> {
         let matches: Vec<_> = self.regexes.matches(url.as_str()).iter().collect();
@@ -91,5 +137,15 @@ impl Platforms {
                 None
             }
         })
+    }
+    pub fn add_monitored_url(&self, url: &Url) {
+        if let Err(e) = self.work_sender.send(Workload::Add(url.clone())) {
+            log::warn!("Failed to add monitored_url: {}", e);
+        }
+    }
+    pub fn remove_monitored_url(&self, url: &Url) {
+        if let Err(e) = self.work_sender.send(Workload::Remove(url.clone())) {
+            log::warn!("Failed to remove monitored_url: {}", e);
+        }
     }
 }

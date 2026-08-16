@@ -1,6 +1,4 @@
 use regex::Regex;
-use serde::Deserialize;
-use serde::Serialize;
 use url::Url;
 
 #[derive(Debug, Clone)]
@@ -109,12 +107,4 @@ fn extract_links(markdown: &str, base: &Url) -> Vec<Url> {
     links.sort();
     links.dedup();
     links
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DocumentSnapshot {
-    pub url: Url,
-    pub title: Option<String>,
-    pub markdown: String,
-    pub links: Vec<Url>,
 }

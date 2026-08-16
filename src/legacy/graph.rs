@@ -325,27 +325,6 @@ impl GraphStore {
             .min()
     }
 
-    pub fn prune_unreachable(&mut self) -> Vec<Url> {
-        let reachable = self.reachable_urls();
-        let to_remove: Vec<Url> = self
-            .documents
-            .keys()
-            .filter(|url| !reachable.contains(*url))
-            .cloned()
-            .collect();
-
-        for url in &to_remove {
-            if let Some(node) = self.documents.get(url) {
-                if node.is_root {
-                    continue;
-                }
-            }
-            self.documents.remove(url);
-        }
-
-        to_remove
-    }
-
     pub fn reachable_urls(&self) -> HashSet<Url> {
         let mut reachable = HashSet::new();
         let mut queue = VecDeque::new();
@@ -366,35 +345,6 @@ impl GraphStore {
         }
 
         reachable
-    }
-
-    pub fn to_state(&self) -> ArchiveState {
-        let mut documents: Vec<_> = self
-            .documents
-            .values()
-            .map(|node| DocumentState {
-                url: node.url.clone(),
-                platform: node.platform.clone(),
-                archive_path: node.archive_path.clone(),
-                title: node.title.clone(),
-                links: node.links.clone(),
-                is_root: node.is_root,
-                last_attempt_unix: node.last_attempt_unix,
-                last_success_unix: node.last_success_unix,
-                consecutive_successes: node.consecutive_successes,
-                consecutive_failures: node.consecutive_failures,
-                next_check_unix: node.next_check_unix,
-                poll_interval_secs: node.poll_interval_secs,
-                domain_gap_secs: node.domain_gap_secs,
-                max_backoff_secs: node.max_backoff_secs,
-            })
-            .collect();
-        documents.sort_by_key(|doc| doc.url.to_string());
-
-        let mut domains: Vec<_> = self.domains.values().cloned().collect();
-        domains.sort_by_key(|domain| domain.domain.clone());
-
-        ArchiveState { documents, domains }
     }
 }
 
@@ -474,11 +424,9 @@ mod tests {
     use super::*;
     use crate::legacy::config::{Platform, WorkspaceConfig};
     use regex::Regex;
-    use std::path::PathBuf;
 
     fn workspace() -> Result<(WorkspaceConfig, Vec<RootConfig>)> {
         let workspace = WorkspaceConfig {
-            repo_root: PathBuf::from("/tmp/archive"),
             platforms: vec![Platform {
                 name: "example".to_string(),
                 kind: "etherpad".to_string(),

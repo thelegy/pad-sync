@@ -1,10 +1,8 @@
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::Deserialize;
-use std::{
-    collections::HashSet,
-    path::{Path, PathBuf},
-};
+use std::collections::HashSet;
+use std::path::Path;
 use tokio::fs;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -30,7 +28,6 @@ pub struct PlatformsFile {
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceConfig {
-    pub repo_root: PathBuf,
     pub platforms: Vec<Platform>,
 }
 
@@ -55,10 +52,7 @@ impl WorkspaceConfig {
             platforms.push(platform);
         }
 
-        Ok(Self {
-            repo_root,
-            platforms,
-        })
+        Ok(Self { platforms })
     }
 
     pub fn platform_for_url(&self, url: &url::Url) -> Option<&Platform> {

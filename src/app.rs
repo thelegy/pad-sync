@@ -1,6 +1,7 @@
 use crate::archive_repo::ArchiveRepo;
 use crate::backends::BackendRegistry;
 use crate::bootstrap::bootstrap;
+use crate::supervisor::Supervisor;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use futures::stream::{self, StreamExt};
@@ -8,6 +9,7 @@ use log::{info, warn};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::time::sleep;
 use tokio::{signal, sync::RwLock};
 
 #[derive(Debug, Parser)]
@@ -54,15 +56,34 @@ pub async fn run() -> Result<()> {
             Ok(())
         }
         Command::Serve => {
-            let _ = bootstrap(&cli.archive_repo).await?;
-            todo!();
-            let context = AppContext::load(cli.archive_repo).await?;
-            let mut graph = context.graph.clone();
-            loop {
-                let sleep_for = run_once(&context, &mut graph, cli.max_parallel_fetches).await?;
-                tokio::select! {
-                    _ = signal::ctrl_c() => break,
-                    _ = tokio::time::sleep(sleep_for) => {}
+            let supervisor = Supervisor::default();
+            let _x = bootstrap(supervisor.handle(), &cli.archive_repo).await?;
+            let handle = supervisor.handle();
+            supervisor.handle().spawn({
+                async move {
+                    if handle
+                        .token()
+                        .run_until_cancelled(sleep(Duration::from_secs(30)))
+                        .await
+                        .is_some()
+                    {
+                        log::debug!("Cancel");
+                        handle.token().cancel();
+                    }
+                    Ok(())
+                }
+            })?;
+            supervisor.run().await?;
+            if false {
+                let context = AppContext::load(cli.archive_repo).await?;
+                let mut graph = context.graph.clone();
+                loop {
+                    let sleep_for =
+                        run_once(&context, &mut graph, cli.max_parallel_fetches).await?;
+                    tokio::select! {
+                        _ = signal::ctrl_c() => break,
+                        _ = tokio::time::sleep(sleep_for) => {}
+                    }
                 }
             }
             Ok(())
@@ -81,7 +102,7 @@ struct AppContext {
 impl AppContext {
     async fn load(repo_root: PathBuf) -> Result<Self> {
         let repo = ArchiveRepo::new(&repo_root).await?;
-        let roots = repo.roots().await?.clone();
+        let roots = repo.load_roots().await?.clone();
         let repo = RwLock::new(repo);
         let workspace = crate::legacy::config::WorkspaceConfig::load(&repo_root).await?;
         let scanned = repo.write().await.scan_documents().await?;

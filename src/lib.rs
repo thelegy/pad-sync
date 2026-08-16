@@ -5,6 +5,7 @@ pub mod bootstrap;
 pub mod git_repo;
 pub mod link_store;
 pub mod platform;
+pub mod supervisor;
 
 pub(crate) mod legacy;
 

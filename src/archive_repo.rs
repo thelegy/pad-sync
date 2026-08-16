@@ -1,11 +1,10 @@
 use crate::backends::{BackendRegistry, PadBackend as _};
 use crate::git_repo::GitRepo;
-use crate::platform::{Platform, Platforms, PlatformsFile};
+use crate::platform::{PlatformConfig, Platforms, PlatformsFile};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
-use tokio::sync::OnceCell;
 use url::Url;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -30,8 +29,6 @@ pub struct Frontmatter {
 pub struct ArchiveRepo {
     pub repo: GitRepo,
     pub registry: Arc<BackendRegistry>,
-    roots: OnceCell<Vec<RootConfig>>,
-    platforms: OnceCell<Platforms>,
 }
 
 impl ArchiveRepo {
@@ -41,47 +38,31 @@ impl ArchiveRepo {
         Ok(Self {
             repo,
             registry: Arc::default(),
-            roots: OnceCell::new(),
-            platforms: OnceCell::new(),
         })
     }
 
-    pub async fn roots(&self) -> Result<&Vec<RootConfig>> {
-        self.roots
-            .get_or_try_init(async || {
-                let file_contents = self.repo.read_file("roots.toml").await?;
-                let toml: RootsFile = toml::from_str(&file_contents)?;
-                Ok(toml.roots)
-            })
-            .await
+    pub async fn load_roots(&self) -> Result<Vec<RootConfig>> {
+        let file_contents = self.repo.read_file("roots.toml").await?;
+        let toml: RootsFile = toml::from_str(&file_contents)?;
+        Ok(toml.roots)
     }
 
-    pub async fn platforms(&self) -> Result<&Platforms> {
-        self.platforms
-            .get_or_try_init(async || {
-                let file_contents = self.repo.read_file("platforms.toml").await?;
-                let toml: PlatformsFile = toml::from_str(&file_contents)?;
-                let platforms = toml
-                    .platforms
-                    .into_iter()
-                    .map(|config| Platform::new(&self.registry, config))
-                    .collect::<Result<_>>()?;
-                Platforms::new(platforms)
-            })
-            .await
+    pub async fn load_platforms(&self) -> Result<Vec<PlatformConfig>> {
+        let file_contents = self.repo.read_file("platforms.toml").await?;
+        let toml: PlatformsFile = toml::from_str(&file_contents)?;
+        Ok(toml.platforms)
     }
 
     pub async fn read_document2(
         &self,
+        platforms: &Platforms,
         rel_path: impl AsRef<Path>,
     ) -> Result<(Frontmatter, Option<Vec<Url>>)> {
         let raw = self.repo.read_file(rel_path).await?;
         let (metadata, content): (Frontmatter, _) =
             markdown_frontmatter::parse(&raw).context("failed to parse frontmatter")?;
         let url = &metadata.url;
-        let links = self
-            .platforms()
-            .await?
+        let links = platforms
             .platform_for_url(url)?
             .map(|platform| platform.backend.parse_links(url, content))
             .transpose()?;
@@ -138,6 +119,7 @@ impl ArchiveRepo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::supervisor::Supervisor;
     use tempfile::{TempDir, tempdir};
     use tokio::fs;
     use url::Url;
@@ -250,7 +232,7 @@ platform = "example"
         )
         .await?;
 
-        let roots = archive.roots().await?;
+        let roots = archive.load_roots().await?;
         assert_eq!(roots.len(), 1);
         Ok(())
     }
@@ -271,7 +253,12 @@ archive_root = "example"
         )
         .await?;
 
-        let platforms = archive.platforms().await?;
+        let supervisor = Supervisor::default();
+        let platforms = Platforms::new(
+            &supervisor.handle(),
+            &archive.registry,
+            archive.load_platforms().await?,
+        )?;
         assert_eq!(platforms.len(), 1);
         assert!(
             platforms
