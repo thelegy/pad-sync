@@ -8,7 +8,7 @@ use crate::platform::Platforms;
 use crate::supervisor::SupervisorHandle;
 
 pub struct PadSync {
-    _repo: ArchiveRepo,
+    _repo: Arc<ArchiveRepo>,
     _link_store: Arc<LinkStore>,
 }
 
@@ -16,14 +16,15 @@ pub async fn bootstrap(
     supervisor: SupervisorHandle,
     root_dir: impl AsRef<Path>,
 ) -> Result<PadSync> {
-    let repo = ArchiveRepo::new(root_dir).await?;
+    let repo = Arc::new(ArchiveRepo::new(root_dir).await?);
     let root_urls: Vec<_> = repo
         .load_roots()
         .await?
         .into_iter()
         .map(|root_config| root_config.url)
         .collect();
-    let platforms = Platforms::new(&supervisor, &repo.registry, repo.load_platforms().await?)?;
+    let platform_configs = repo.load_platforms().await?;
+    let platforms = Platforms::new(&supervisor, &repo, platform_configs)?;
     let link_store = LinkStore::new(
         &root_urls,
         {
@@ -36,14 +37,13 @@ pub async fn bootstrap(
         },
     );
     let mut bootstrap_links = vec![];
-    for rel_path in repo.repo.ls_files("*.md").await? {
-        match repo.read_document2(&platforms, &rel_path).await {
-            Ok((metadata, urls)) => {
-                let link = link_store.get_link(&metadata.url)?;
-                link.set_links(&urls.unwrap_or_default())?;
-                bootstrap_links.push(link);
-            }
-            Err(e) => log::warn!("Failed to process {}: {}", rel_path.display(), e),
+    {
+        // let repo = repo.read().await;
+
+        for (metadata, urls) in repo.read_documents(&platforms, "*.md").await? {
+            let link = link_store.get_link(&metadata.url)?;
+            link.set_links(&urls.unwrap_or_default())?;
+            bootstrap_links.push(link);
         }
     }
     // todo!("Arm the callbacks");

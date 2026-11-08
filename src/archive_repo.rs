@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
+use tokio::sync::RwLock;
 use url::Url;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -27,7 +28,7 @@ pub struct Frontmatter {
 
 #[derive(Debug)]
 pub struct ArchiveRepo {
-    pub repo: GitRepo,
+    pub repo: RwLock<GitRepo>,
     pub registry: Arc<BackendRegistry>,
 }
 
@@ -36,29 +37,40 @@ impl ArchiveRepo {
         let mut repo = GitRepo::new(root)?;
         repo.hard_reset_to_upstream().await?;
         Ok(Self {
-            repo,
+            repo: RwLock::new(repo),
             registry: Arc::default(),
         })
     }
 
     pub async fn load_roots(&self) -> Result<Vec<RootConfig>> {
-        let file_contents = self.repo.read_file("roots.toml").await?;
+        let repo = self.repo.read().await;
+        let file_contents = repo.read_file("roots.toml").await?;
         let toml: RootsFile = toml::from_str(&file_contents)?;
         Ok(toml.roots)
     }
 
     pub async fn load_platforms(&self) -> Result<Vec<PlatformConfig>> {
-        let file_contents = self.repo.read_file("platforms.toml").await?;
+        let repo = self.repo.read().await;
+        let file_contents = repo.read_file("platforms.toml").await?;
         let toml: PlatformsFile = toml::from_str(&file_contents)?;
         Ok(toml.platforms)
     }
 
-    pub async fn read_document2(
+    pub async fn read_document(
         &self,
         platforms: &Platforms,
         rel_path: impl AsRef<Path>,
     ) -> Result<(Frontmatter, Option<Vec<Url>>)> {
-        let raw = self.repo.read_file(rel_path).await?;
+        let repo = self.repo.read().await;
+        Self::read_document_from_repo(platforms, &repo, rel_path).await
+    }
+
+    async fn read_document_from_repo(
+        platforms: &Platforms,
+        repo: &GitRepo,
+        rel_path: impl AsRef<Path>,
+    ) -> Result<(Frontmatter, Option<Vec<Url>>)> {
+        let raw = repo.read_file(rel_path).await?;
         let (metadata, content): (Frontmatter, _) =
             markdown_frontmatter::parse(&raw).context("failed to parse frontmatter")?;
         let url = &metadata.url;
@@ -69,18 +81,36 @@ impl ArchiveRepo {
         Ok((metadata, links))
     }
 
+    pub async fn read_documents(
+        &self,
+        platforms: &Platforms,
+        pathspec: &str,
+    ) -> Result<Vec<(Frontmatter, Option<Vec<Url>>)>> {
+        let repo = self.repo.read().await;
+        let rel_paths = repo.ls_files(pathspec).await?;
+        let mut documents = Vec::with_capacity(rel_paths.len());
+        for rel_path in rel_paths {
+            match Self::read_document_from_repo(platforms, &repo, &rel_path).await {
+                Ok(doc) => documents.push(doc),
+                Err(e) => log::warn!("Failed to process {}: {}", rel_path.display(), e),
+            }
+        }
+        Ok(documents)
+    }
+
     pub async fn scan_documents(&self) -> Result<Vec<crate::legacy::git_store::ArchivedDocument>> {
         let mut documents = vec![];
-        for file_path in self.repo.ls_files("*.md").await? {
-            if let Some(document) = self.read_document(&file_path).await? {
+        let repo = self.repo.read().await;
+        for file_path in repo.ls_files("*.md").await? {
+            if let Some(document) = self.legacy_read_document(&file_path).await? {
                 documents.push(document);
             }
         }
         Ok(documents)
     }
 
-    pub async fn write_document(
-        &mut self,
+    pub async fn legacy_write_document(
+        &self,
         node: &crate::legacy::graph::DocumentNode,
     ) -> Result<()> {
         let rel_path = node.archive_path.clone();
@@ -90,28 +120,38 @@ impl ArchiveRepo {
             .context("missing markdown body for document write")?;
         let rendered =
             crate::legacy::git_store::render_document(node.title.as_deref(), &node.url, body);
-        self.repo.write_file(&rel_path, &rendered).await?;
-        self.repo
-            .commit_and_push(&format!("archive update: {}", node.url))
+        let mut repo = self.repo.write().await;
+        repo.write_file(&rel_path, &rendered).await?;
+        repo.commit_and_push(&format!("archive update: {}", node.url))
             .await
     }
 
-    pub async fn delete_document(&mut self, rel_path: impl AsRef<Path>) -> Result<()> {
+    pub async fn write_document(
+        &self,
+        rel_path: impl AsRef<Path>,
+        frontmatter: Frontmatter,
+        content: &str,
+    ) -> Result<bool> {
+        todo!()
+    }
+
+    pub async fn delete_document(&self, rel_path: impl AsRef<Path>) -> Result<()> {
         let rel_path = rel_path.as_ref();
-        if self.repo.remove_file(rel_path).await? {
-            self.repo
-                .commit_and_push(&format!("archive delete: {}", rel_path.display()))
+        let mut repo = self.repo.write().await;
+        if repo.remove_file(rel_path).await? {
+            repo.commit_and_push(&format!("archive delete: {}", rel_path.display()))
                 .await
         } else {
             Ok(())
         }
     }
 
-    async fn read_document(
+    async fn legacy_read_document(
         &self,
         rel_path: impl AsRef<Path>,
     ) -> Result<Option<crate::legacy::git_store::ArchivedDocument>> {
-        let raw = self.repo.read_file(rel_path).await?;
+        let repo = self.repo.read().await;
+        let raw = repo.read_file(rel_path).await?;
         Ok(crate::legacy::git_store::parse_document(&raw))
     }
 }
@@ -273,13 +313,13 @@ archive_root = "example"
         let mut archive = TestArchiveRepo::new().await?;
 
         archive
-            .write_document(&sample_node("# Pad\n\nFirst\n"))
+            .legacy_write_document(&sample_node("# Pad\n\nFirst\n"))
             .await
             .unwrap();
         assert_eq!(commit_count(archive.remote(), "main"), 2);
 
         archive
-            .write_document(&sample_node("# Pad\n\nSecond\n"))
+            .legacy_write_document(&sample_node("# Pad\n\nSecond\n"))
             .await
             .unwrap();
         assert_eq!(commit_count(archive.remote(), "main"), 3);
@@ -292,7 +332,7 @@ archive_root = "example"
         let mut archive = TestArchiveRepo::new().await?;
 
         archive
-            .write_document(&sample_node("# Pad\n\nFirst\n"))
+            .legacy_write_document(&sample_node("# Pad\n\nFirst\n"))
             .await
             .unwrap();
         assert_eq!(commit_count(archive.remote(), "main"), 2);

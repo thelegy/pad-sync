@@ -9,8 +9,8 @@ use log::{info, warn};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::signal;
 use tokio::time::sleep;
-use tokio::{signal, sync::RwLock};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -93,7 +93,7 @@ pub async fn run() -> Result<()> {
 
 struct AppContext {
     workspace: crate::legacy::config::WorkspaceConfig,
-    repo: RwLock<ArchiveRepo>,
+    repo: ArchiveRepo,
     repo_path: Arc<PathBuf>,
     backend_registry: Arc<BackendRegistry>,
     graph: crate::legacy::graph::GraphStore,
@@ -103,9 +103,8 @@ impl AppContext {
     async fn load(repo_root: PathBuf) -> Result<Self> {
         let repo = ArchiveRepo::new(&repo_root).await?;
         let roots = repo.load_roots().await?.clone();
-        let repo = RwLock::new(repo);
         let workspace = crate::legacy::config::WorkspaceConfig::load(&repo_root).await?;
-        let scanned = repo.write().await.scan_documents().await?;
+        let scanned = repo.scan_documents().await?;
         let now = unix_now();
         let graph = crate::legacy::graph::GraphStore::default().seed_from_workspace(
             &workspace,
@@ -140,7 +139,7 @@ async fn run_once(
     info!("fetching {} document(s)", batch.len());
     let workspace = context.workspace.clone();
     let registry = &context.backend_registry;
-    let mut repo = context.repo.write().await;
+    let repo = &context.repo;
 
     let results = stream::iter(batch.into_iter().map(|url| {
         let workspace = workspace.clone();
@@ -172,7 +171,7 @@ async fn run_once(
                     now,
                 )?;
                 if let Some(node) = graph.documents.get(&url) {
-                    repo.write_document(node).await?;
+                    repo.legacy_write_document(node).await?;
                 }
                 if !discovered.is_empty() {
                     info!("discovered {} new links from {}", discovered.len(), url);
