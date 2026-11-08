@@ -19,8 +19,9 @@ pub struct RootsFile {
     roots: Vec<RootConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Frontmatter {
+    #[serde(alias = "source_url")]
     pub url: Url,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -132,7 +133,26 @@ impl ArchiveRepo {
         frontmatter: Frontmatter,
         content: &str,
     ) -> Result<bool> {
-        todo!()
+        let mut repo = self.repo.write().await;
+        match repo.read_file(&rel_path).await {
+            Ok(raw) => {
+                let (previous, body): (Frontmatter, _) = markdown_frontmatter::parse(&raw)
+                    .context("failed to parse archived frontmatter")?;
+                if previous == frontmatter && body == content {
+                    return Ok(false);
+                }
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        let rendered = format!("+++\n{}+++\n{}", toml::to_string(&frontmatter)?, content);
+        repo.write_file(rel_path, rendered).await?;
+        repo.commit_and_push(&format!("archive update: {}", frontmatter.url))
+            .await?;
+        Ok(true)
     }
 
     pub async fn delete_document(&self, rel_path: impl AsRef<Path>) -> Result<()> {
@@ -296,7 +316,7 @@ archive_root = "example"
         let supervisor = Supervisor::default();
         let platforms = Platforms::new(
             &supervisor.handle(),
-            &archive.registry,
+            &Arc::new(ArchiveRepo::new(archive.path()).await?),
             archive.load_platforms().await?,
         )?;
         assert_eq!(platforms.len(), 1);
@@ -324,6 +344,84 @@ archive_root = "example"
             .unwrap();
         assert_eq!(commit_count(archive.remote(), "main"), 3);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn accepts_existing_frontmatter_and_preserves_invalid_files() -> Result<()> {
+        let archive = TestArchiveRepo::new().await?;
+        let metadata = Frontmatter {
+            url: Url::parse("https://example.invalid/pad")?,
+            title: Some("Pad".into()),
+        };
+        let existing = "---\nsource_url: https://example.invalid/pad\ntitle: Pad\n---\nFirst\n";
+        fs::write(archive.path().join("pad.md"), existing).await?;
+        assert!(
+            !archive
+                .write_document("pad.md", metadata.clone(), "First\n")
+                .await?
+        );
+        assert_eq!(
+            fs::read_to_string(archive.path().join("pad.md")).await?,
+            existing
+        );
+        let (old_name, _): (Frontmatter, _) = markdown_frontmatter::parse(
+            "+++\nurl = 'https://example.invalid/pad'\ntitle = 'Pad'\n+++\nFirst\n",
+        )?;
+        assert_eq!(old_name, metadata);
+
+        let invalid = "---\ntitle: Missing URL\n---\nKeep me\n";
+        fs::write(archive.path().join("pad.md"), invalid).await?;
+        assert!(
+            archive
+                .write_document("pad.md", metadata, "Replacement\n")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(archive.path().join("pad.md")).await?,
+            invalid
+        );
+        assert_eq!(commit_count(archive.remote(), "main"), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetched_documents_only_commit_changes() -> Result<()> {
+        let archive = TestArchiveRepo::new().await?;
+        let mut metadata = Frontmatter {
+            url: Url::parse("https://example.invalid/pad")?,
+            title: Some("Pad".into()),
+        };
+        assert!(
+            archive
+                .write_document("pads/pad.md", metadata.clone(), "First\n")
+                .await?
+        );
+        assert!(
+            !archive
+                .write_document("pads/pad.md", metadata.clone(), "First\n")
+                .await?
+        );
+        assert_eq!(commit_count(archive.remote(), "main"), 2);
+        assert!(
+            archive
+                .write_document("pads/pad.md", metadata.clone(), "Second\n")
+                .await?
+        );
+        metadata.title = Some("Renamed".into());
+        assert!(
+            archive
+                .write_document("pads/pad.md", metadata.clone(), "Second\n")
+                .await?
+        );
+        assert_eq!(commit_count(archive.remote(), "main"), 4);
+        let raw = fs::read_to_string(archive.path().join("pads/pad.md")).await?;
+        assert!(raw.contains("\nurl = "));
+        assert!(!raw.contains("source_url"));
+        let (stored, body): (Frontmatter, _) = markdown_frontmatter::parse(&raw)?;
+        assert_eq!(stored, metadata);
+        assert_eq!(body, "Second\n");
         Ok(())
     }
 

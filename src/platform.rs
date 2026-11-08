@@ -77,6 +77,7 @@ pub struct Scheduler {
     work_receiver: mpsc::UnboundedReceiver<Workload>,
     backend: Arc<AnyPadBackend>,
     repo: Arc<ArchiveRepo>,
+    archive_root: String,
 }
 impl Scheduler {
     pub fn new(
@@ -84,6 +85,7 @@ impl Scheduler {
         work_receiver: mpsc::UnboundedReceiver<Workload>,
         backend: Arc<AnyPadBackend>,
         repo: Arc<ArchiveRepo>,
+        archive_root: String,
     ) -> Self {
         let heap: BinaryHeap<FetchJob> = BinaryHeap::new();
         Self {
@@ -92,6 +94,7 @@ impl Scheduler {
             work_receiver,
             backend,
             repo,
+            archive_root,
         }
     }
     pub async fn run(mut self) -> Result<()> {
@@ -99,6 +102,10 @@ impl Scheduler {
             if let Err(err) = self.fetch(&job).await {
                 log::warn!("Error fetching: {:?}", err);
             }
+            self.heap.push(FetchJob {
+                url: job.url,
+                scheduled_time: SystemTime::now() + Duration::from_secs(5),
+            });
             self.token
                 .run_until_cancelled(time::sleep(Duration::from_secs(5)))
                 .await;
@@ -109,7 +116,14 @@ impl Scheduler {
         log::info!("Run job: {:?}", job);
         let (frontmatter, content) = self.backend.fetch(&job.url).await?;
         log::debug!("Fetched: ({}) {:?}", content.len(), frontmatter);
-        // todo!()
+        let path = crate::legacy::graph::archive_path_for_url(
+            std::path::Path::new(""),
+            &self.archive_root,
+            &job.url,
+        )?;
+        self.repo
+            .write_document(path, frontmatter, &content)
+            .await?;
         Ok(())
     }
     fn process_workload(&mut self, workload: Workload) {
@@ -167,6 +181,7 @@ impl Platform {
             work_receiver,
             backend.clone(),
             repo.clone(),
+            info.archive_root.clone(),
         );
         supervisor.spawn(scheduler.run())?;
         Ok(Platform {

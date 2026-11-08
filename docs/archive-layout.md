@@ -72,11 +72,14 @@ Use percent-encoding for path segments that are not safe or stable as raw filena
 
 Archived pads are stored as Markdown files.
 
-Recommended frontmatter:
+Frontmatter uses `url`; the reader also accepts legacy `source_url` fields.
+Both YAML (`---`) and TOML (`+++`) frontmatter are supported.
+
+Example:
 
 ```md
 ---
-source_url: "https://example.invalid/p/example-pad"
+url: "https://example.invalid/p/example-pad"
 title: "Example Pad"
 ---
 

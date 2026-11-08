@@ -52,3 +52,11 @@ This is not a general event bus. Most coordination is plain async function calls
 - Archive fallback for non-pad links can be inserted behind the same retrieval interface later.
 - A read-only web UI can consume the graph and scheduler state without changing the crawl/write pipeline.
 - Manual rescheduling can be modeled as an external event into the scheduler.
+
+## Current fetch handling
+
+Each platform scheduler compares fetched frontmatter and Markdown with the archive on disk.
+New or changed documents are written, committed, and pushed under the archive write lock;
+identical documents leave the file untouched. Every attempt is rescheduled after five
+seconds, including failures, which leave archived content unchanged. Adaptive backoff
+and updating graph links after a fetch remain future work.
