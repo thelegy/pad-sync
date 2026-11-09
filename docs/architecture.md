@@ -57,8 +57,16 @@ This is not a general event bus. Most coordination is plain async function calls
 
 Each platform scheduler compares fetched frontmatter and Markdown with the archive on disk.
 New or changed documents are written, committed, and pushed under the archive write lock;
-identical documents leave the file untouched. Each document is rescheduled after five
-seconds, including failures, which leave archived content unchanged.
+identical documents leave the file untouched. Each document starts with a five-second
+poll interval. Unchanged content and document-specific errors (including 404) double
+its interval from five seconds up to a maximum of seven days. New or changed content
+resets it to five seconds. Platform failures and archive write failures preserve the
+existing document interval. Failed retrievals leave archived content unchanged.
+
+The scheduler waits until both the document's next check and the platform cooldown
+permit a fetch. One stable or missing document does not delay other documents.
+Document scheduling uses monotonic time and is kept only in memory; removing a URL
+forgets its interval, and restart or re-adding it starts fresh.
 
 Each platform has an independent cooldown gating all its queued documents. Connection,
 timeout, request transport, and response body transport errors, HTTP 408/429, and HTTP

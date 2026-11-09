@@ -10,7 +10,7 @@ use std::collections::binary_heap::PeekMut;
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::{select, time};
 use tokio_util::sync::CancellationToken;
@@ -85,13 +85,26 @@ pub struct PlatformsFile {
 #[derive(Debug, Clone)]
 pub struct FetchJob {
     url: Url,
-    scheduled_time: std::time::SystemTime,
+    scheduled_time: time::Instant,
+    interval: Duration,
 }
 impl FetchJob {
     pub fn time_until_scheduled(&self) -> Duration {
         self.scheduled_time
-            .duration_since(SystemTime::now())
-            .unwrap_or_default()
+            .saturating_duration_since(time::Instant::now())
+    }
+    fn reschedule(&mut self, outcome: FetchOutcome) -> Result<()> {
+        self.interval = match outcome {
+            FetchOutcome::Changed => POLL_INTERVAL,
+            FetchOutcome::Unchanged | FetchOutcome::DocumentFailure => {
+                self.interval.saturating_mul(2).min(MAX_DOCUMENT_BACKOFF)
+            }
+            FetchOutcome::PlatformFailure | FetchOutcome::ArchiveFailure => self.interval,
+        };
+        self.scheduled_time = time::Instant::now()
+            .checked_add(self.interval)
+            .ok_or_else(|| anyhow!("document schedule exceeds clock range"))?;
+        Ok(())
     }
 }
 impl PartialEq for FetchJob {
@@ -113,6 +126,16 @@ impl Ord for FetchJob {
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_PLATFORM_BACKOFF: Duration = Duration::from_secs(300);
+const MAX_DOCUMENT_BACKOFF: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+#[derive(Debug, Clone, Copy)]
+enum FetchOutcome {
+    Changed,
+    Unchanged,
+    DocumentFailure,
+    PlatformFailure,
+    ArchiveFailure,
+}
 
 #[derive(Debug, Default)]
 struct PlatformBackoff {
@@ -169,30 +192,38 @@ impl Scheduler {
         }
     }
     pub async fn run(mut self) -> Result<()> {
-        while let Some(job) = self.next_job().await {
-            self.fetch(&job).await;
-            self.heap.push(FetchJob {
-                url: job.url,
-                scheduled_time: SystemTime::now() + POLL_INTERVAL,
-            });
+        while let Some(mut job) = self.next_job().await {
+            let Some(outcome) = self.fetch(&job).await else {
+                break;
+            };
+            job.reschedule(outcome)?;
+            log::debug!(
+                "Rescheduled {} after {:?} ({outcome:?})",
+                job.url,
+                job.interval
+            );
+            self.heap.push(job);
         }
         Ok(())
     }
-    async fn fetch(&mut self, job: &FetchJob) {
+    async fn fetch(&mut self, job: &FetchJob) -> Option<FetchOutcome> {
         log::info!("Run job: {:?}", job);
         let snapshot = self
             .token
             .run_until_cancelled(self.backend.fetch(&job.url))
             .await;
-        let Some(snapshot) = snapshot else {
-            return;
-        };
-        match snapshot {
+        let snapshot = snapshot?;
+        Some(match snapshot {
             Ok((frontmatter, content)) => {
                 self.backoff.record(None);
                 let path = self.platform.archive_path(&job.url);
-                if let Err(error) = self.repo.write_document(path, frontmatter, &content).await {
-                    log::warn!("Archive write failed for {}: {error:#}", job.url);
+                match self.repo.write_document(path, frontmatter, &content).await {
+                    Ok(true) => FetchOutcome::Changed,
+                    Ok(false) => FetchOutcome::Unchanged,
+                    Err(error) => {
+                        log::warn!("Archive write failed for {}: {error:#}", job.url);
+                        FetchOutcome::ArchiveFailure
+                    }
                 }
             }
             Err(error) => {
@@ -204,17 +235,27 @@ impl Scheduler {
                     self.platform.name,
                     self.backoff.delay,
                 );
+                match scope {
+                    FailureScope::Document => FetchOutcome::DocumentFailure,
+                    FailureScope::Platform => FetchOutcome::PlatformFailure,
+                }
             }
-        }
+        })
     }
     fn process_workload(&mut self, workload: Workload) {
         match workload {
             Workload::Add(url) => {
                 if self.heap.iter().all(|x| x.url != url) {
-                    let schdeduled_time = SystemTime::now() + Duration::from_secs(1);
+                    let Some(scheduled_time) =
+                        time::Instant::now().checked_add(Duration::from_secs(1))
+                    else {
+                        log::warn!("Unable to schedule {}: clock range exceeded", url);
+                        return;
+                    };
                     self.heap.push(FetchJob {
                         url,
-                        scheduled_time: schdeduled_time,
+                        scheduled_time,
+                        interval: POLL_INTERVAL,
                     });
                 }
             }
@@ -400,6 +441,45 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
+    async fn document_backoff_tracks_stability_and_errors() -> Result<()> {
+        let mut job = FetchJob {
+            url: Url::parse("https://example.invalid/stable")?,
+            scheduled_time: time::Instant::now(),
+            interval: POLL_INTERVAL,
+        };
+        for (outcome, seconds) in [
+            (FetchOutcome::Unchanged, 10),
+            (FetchOutcome::DocumentFailure, 20),
+            (FetchOutcome::Unchanged, 40),
+            (FetchOutcome::DocumentFailure, 80),
+            (FetchOutcome::Unchanged, 160),
+            (FetchOutcome::DocumentFailure, 320),
+            (FetchOutcome::Unchanged, 640),
+            (FetchOutcome::Unchanged, 1_280),
+            (FetchOutcome::Unchanged, 2_560),
+            (FetchOutcome::Unchanged, 5_120),
+            (FetchOutcome::Unchanged, 10_240),
+            (FetchOutcome::Unchanged, 20_480),
+            (FetchOutcome::Unchanged, 40_960),
+            (FetchOutcome::Unchanged, 81_920),
+            (FetchOutcome::DocumentFailure, 163_840),
+            (FetchOutcome::DocumentFailure, 327_680),
+            (FetchOutcome::DocumentFailure, 604_800),
+            (FetchOutcome::Unchanged, 604_800),
+            (FetchOutcome::PlatformFailure, 604_800),
+            (FetchOutcome::ArchiveFailure, 604_800),
+            (FetchOutcome::Changed, 5),
+            (FetchOutcome::Unchanged, 10),
+        ] {
+            job.reschedule(outcome)?;
+            assert_eq!(job.time_until_scheduled(), Duration::from_secs(seconds));
+            time::advance(Duration::from_secs(seconds)).await;
+            assert_eq!(job.time_until_scheduled(), Duration::ZERO);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn platform_backoff_doubles_caps_and_resets() {
         let mut backoff = PlatformBackoff::default();
         assert_eq!(backoff.remaining(), Duration::ZERO);
@@ -442,7 +522,8 @@ mod tests {
         for url in [&removed, &remaining] {
             scheduler.heap.push(FetchJob {
                 url: url.clone(),
-                scheduled_time: SystemTime::now(),
+                scheduled_time: time::Instant::now(),
+                interval: POLL_INTERVAL,
             });
         }
         scheduler.backoff.record(Some(FailureScope::Platform));
@@ -456,6 +537,36 @@ mod tests {
         assert_eq!(job.url, remaining);
         assert_eq!(started.elapsed(), Duration::from_secs(20));
         assert!(scheduler.heap.is_empty());
+
+        // A stable document must not delay another document on the same platform.
+        let mut stable = FetchJob {
+            url: Url::parse("https://example.invalid/stable")?,
+            scheduled_time: time::Instant::now(),
+            interval: POLL_INTERVAL,
+        };
+        stable.reschedule(FetchOutcome::Unchanged)?;
+        stable.reschedule(FetchOutcome::DocumentFailure)?;
+        let mut changed = FetchJob {
+            url: Url::parse("https://example.invalid/changed")?,
+            scheduled_time: time::Instant::now(),
+            interval: MAX_DOCUMENT_BACKOFF,
+        };
+        changed.reschedule(FetchOutcome::Changed)?;
+        scheduler.heap.extend([stable, changed]);
+        scheduler.backoff.record(None);
+        let started = time::Instant::now();
+        let next = scheduler
+            .next_job()
+            .await
+            .ok_or_else(|| anyhow!("missing changed job"))?;
+        assert_eq!(next.url.path(), "/changed");
+        assert_eq!(started.elapsed(), POLL_INTERVAL);
+        let next = scheduler
+            .next_job()
+            .await
+            .ok_or_else(|| anyhow!("missing stable job"))?;
+        assert_eq!(next.url.path(), "/stable");
+        assert_eq!(started.elapsed(), Duration::from_secs(20));
         sender.send(Workload::Add(Url::parse("https://example.invalid/new")?))?;
         token.cancel();
         assert!(scheduler.next_job().await.is_none());
