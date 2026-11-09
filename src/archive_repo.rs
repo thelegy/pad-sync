@@ -229,6 +229,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disabled_platform_preserves_archive_and_reads_links() -> Result<()> {
+        let archive = TestArchiveRepo::new().await?;
+        let content = "[Child](https://example.invalid/child)\n";
+        archive
+            .write_document("disabled/pad.md", sample_frontmatter()?, content)
+            .await?;
+        let before = fs::read(archive.path().join("disabled/pad.md")).await?;
+        let repo = Arc::new(ArchiveRepo::new(archive.path()).await?);
+        let config: crate::platform::PlatformsFile = toml::from_str(
+            r#"
+[[platforms]]
+name = "disabled"
+kind = "etherpad"
+enabled = false
+match = '^https://example\.invalid/.*$'
+archive_root = "disabled"
+"#,
+        )?;
+        let supervisor = Supervisor::default();
+        let platforms = Platforms::new(&supervisor.handle(), &repo, config.platforms)?;
+        let url = Url::parse("https://example.invalid/pad")?;
+        let platform = platforms
+            .platform_for_url(&url)?
+            .context("disabled platform must still match")?;
+        assert!(!platform.enabled);
+        platforms.add_monitored_url(&url);
+        let (metadata, links) = repo.read_document(&platforms, "disabled/pad.md").await?;
+        assert_eq!(metadata.url, url);
+        assert_eq!(
+            links,
+            Some(vec![Url::parse("https://example.invalid/child")?])
+        );
+        assert_eq!(
+            fs::read(archive.path().join("disabled/pad.md")).await?,
+            before
+        );
+        assert_eq!(commit_count(archive.remote(), "main"), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn reconstructs_last_change_from_git() -> Result<()> {
         let archive = TestArchiveRepo::new().await?;
         archive

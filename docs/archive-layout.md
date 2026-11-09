@@ -30,6 +30,9 @@ Fields:
 
 - `name`: stable platform identifier used by the crawler
 - `kind`: backend type, for example `etherpad`
+- `enabled`: optional boolean, defaults to `true`; `false` recognizes URLs but starts
+  no scheduler and makes no fetches. Existing archived files remain untouched; their
+  outgoing links are still parsed locally at startup using `kind`.
 - `match`: URL regex used to detect documents belonging to this platform
 - `archive_root`: top-level directory name used in the archive repo
 

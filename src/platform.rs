@@ -74,8 +74,14 @@ fn sanitize_segment(segment: &str) -> String {
 #[derive(Debug, Clone, Deserialize)]
 pub struct PlatformConfig {
     pub kind: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
     #[serde(flatten)]
     pub info: PlatformInfo,
+}
+
+fn default_enabled() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -383,7 +389,8 @@ impl Scheduler {
 pub struct Platform {
     pub backend: Arc<AnyPadBackend>,
     pub info: PlatformInfo,
-    work_sender: mpsc::UnboundedSender<Workload>,
+    pub enabled: bool,
+    work_sender: Option<mpsc::UnboundedSender<Workload>>,
 }
 impl Platform {
     pub fn new(
@@ -395,25 +402,33 @@ impl Platform {
     ) -> Result<Self> {
         let backend = registry.backend_for_kind(&config.kind)?;
         let info = config.info;
-        let (work_sender, work_receiver) = mpsc::unbounded_channel();
-        let mut scheduler = Scheduler::new(
-            supervisor.token().clone(),
-            work_receiver,
-            backend.clone(),
-            repo.clone(),
-            info.clone(),
-        );
-        scheduler.graph = graph;
-        supervisor.spawn(scheduler.run())?;
+        let work_sender = if config.enabled {
+            let (sender, receiver) = mpsc::unbounded_channel();
+            let mut scheduler = Scheduler::new(
+                supervisor.token().clone(),
+                receiver,
+                backend.clone(),
+                repo.clone(),
+                info.clone(),
+            );
+            scheduler.graph = graph;
+            supervisor.spawn(scheduler.run())?;
+            Some(sender)
+        } else {
+            None
+        };
         Ok(Platform {
             backend,
             info,
+            enabled: config.enabled,
             work_sender,
         })
     }
     pub fn send_workload(&self, workload: Workload) {
-        if let Err(e) = self.work_sender.send(workload) {
-            log::warn!("Failed to send workload: {}", e);
+        if let Some(sender) = &self.work_sender {
+            if let Err(e) = sender.send(workload) {
+                log::warn!("Failed to send workload: {}", e);
+            }
         }
     }
 }
@@ -484,12 +499,14 @@ impl Platforms {
                     .run_until_cancelled(work_receiver.recv())
                     .await
                 {
-                    match &workload {
-                        Workload::Add(url) => log::info!("Add: {}", url),
-                        Workload::Remove(url) => log::info!("Remove: {}", url),
-                    }
                     if let Some(platform) = platforms.platform_for_url(workload.url())? {
-                        platform.send_workload(workload);
+                        if platform.enabled {
+                            match &workload {
+                                Workload::Add(url) => log::info!("Add: {}", url),
+                                Workload::Remove(url) => log::info!("Remove: {}", url),
+                            }
+                            platform.send_workload(workload);
+                        }
                     } else {
                         log::warn!("Failed to get platform for {}", workload.url())
                     }
@@ -541,6 +558,50 @@ impl Platforms {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_platform_has_no_scheduler() -> Result<()> {
+        let config: PlatformsFile = toml::from_str(
+            r#"
+[[platforms]]
+name = "disabled"
+kind = "etherpad"
+enabled = false
+match = '^https://example\.invalid/p/[^/]+$'
+archive_root = "disabled"
+[[platforms]]
+name = "default"
+kind = "etherpad"
+match = '^https://other\.invalid/p/[^/]+$'
+archive_root = "default"
+"#,
+        )?;
+        let mut configs = config.platforms.into_iter();
+        let disabled = configs.next().ok_or_else(|| anyhow!("missing config"))?;
+        assert!(!disabled.enabled);
+        assert!(
+            configs
+                .next()
+                .ok_or_else(|| anyhow!("missing default config"))?
+                .enabled
+        );
+        let root = tempfile::tempdir()?;
+        let repo = Arc::new(ArchiveRepo {
+            repo: tokio::sync::RwLock::new(crate::git_repo::GitRepo::new(root.path())?),
+            registry: Arc::default(),
+        });
+        let supervisor = crate::supervisor::Supervisor::default();
+        let platform = Platform::new(
+            &supervisor.handle(),
+            &repo,
+            &repo.registry,
+            disabled,
+            Arc::default(),
+        )?;
+        assert!(platform.work_sender.is_none());
+        platform.send_workload(Workload::Add(Url::parse("https://example.invalid/p/pad")?));
+        Ok(())
+    }
 
     #[test]
     fn document_policy_uses_age_and_depth_without_attempt_history() -> Result<()> {
