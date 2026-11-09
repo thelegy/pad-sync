@@ -5,13 +5,6 @@ use url::Url;
 
 pub mod etherpad;
 
-#[derive(Debug, Clone)]
-pub struct FetchSnapshot {
-    pub title: Option<String>,
-    pub markdown: String,
-    pub links: Vec<Url>,
-}
-
 #[allow(async_fn_in_trait)]
 pub trait PadBackend: Send + Sync {
     fn kind(&self) -> &'static str;
@@ -23,21 +16,6 @@ pub trait PadBackend: Send + Sync {
 #[derive(Debug)]
 pub enum AnyPadBackend {
     Etherpad(etherpad::EtherpadBackend),
-}
-impl AnyPadBackend {
-    pub(crate) async fn fetch_legacy(
-        &self,
-        _platform: &crate::legacy::config::Platform,
-        url: &Url,
-    ) -> Result<FetchSnapshot> {
-        let (frontmatter, content) = self.fetch(url).await?;
-        let links = self.parse_links(url, &content)?;
-        Ok(FetchSnapshot {
-            title: frontmatter.title,
-            markdown: content,
-            links,
-        })
-    }
 }
 impl PadBackend for AnyPadBackend {
     fn kind(&self) -> &'static str {

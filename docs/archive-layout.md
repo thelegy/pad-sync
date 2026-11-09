@@ -90,3 +90,6 @@ title: "Example Pad"
 
 - Keep file names stable across refreshes.
 - Keep structure stable enough for machine writes, but simple enough to inspect by hand.
+
+`PlatformInfo::archive_path` owns URL-to-path mapping. The archive repository reads
+and writes the resulting relative path.

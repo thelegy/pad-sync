@@ -99,34 +99,6 @@ impl ArchiveRepo {
         Ok(documents)
     }
 
-    pub async fn scan_documents(&self) -> Result<Vec<crate::legacy::git_store::ArchivedDocument>> {
-        let mut documents = vec![];
-        let repo = self.repo.read().await;
-        for file_path in repo.ls_files("*.md").await? {
-            if let Some(document) = self.legacy_read_document(&file_path).await? {
-                documents.push(document);
-            }
-        }
-        Ok(documents)
-    }
-
-    pub async fn legacy_write_document(
-        &self,
-        node: &crate::legacy::graph::DocumentNode,
-    ) -> Result<()> {
-        let rel_path = node.archive_path.clone();
-        let body = node
-            .markdown
-            .as_ref()
-            .context("missing markdown body for document write")?;
-        let rendered =
-            crate::legacy::git_store::render_document(node.title.as_deref(), &node.url, body);
-        let mut repo = self.repo.write().await;
-        repo.write_file(&rel_path, &rendered).await?;
-        repo.commit_and_push(&format!("archive update: {}", node.url))
-            .await
-    }
-
     pub async fn write_document(
         &self,
         rel_path: impl AsRef<Path>,
@@ -165,15 +137,6 @@ impl ArchiveRepo {
             Ok(())
         }
     }
-
-    async fn legacy_read_document(
-        &self,
-        rel_path: impl AsRef<Path>,
-    ) -> Result<Option<crate::legacy::git_store::ArchivedDocument>> {
-        let repo = self.repo.read().await;
-        let raw = repo.read_file(rel_path).await?;
-        Ok(crate::legacy::git_store::parse_document(&raw))
-    }
 }
 
 #[cfg(test)]
@@ -203,24 +166,11 @@ mod tests {
             .expect("count")
     }
 
-    fn sample_node(markdown: &str) -> crate::legacy::graph::DocumentNode {
-        crate::legacy::graph::DocumentNode {
-            url: Url::parse("https://example.invalid/pad").unwrap(),
-            platform: "etherpad".to_string(),
-            archive_path: "pads/pad.md".to_string(),
-            title: Some("Pad".to_string()),
-            markdown: Some(markdown.to_string()),
-            links: Vec::new(),
-            is_root: false,
-            last_attempt_unix: None,
-            last_success_unix: None,
-            consecutive_successes: 0,
-            consecutive_failures: 0,
-            next_check_unix: 0,
-            poll_interval_secs: 0,
-            domain_gap_secs: 0,
-            max_backoff_secs: 0,
-        }
+    fn sample_frontmatter() -> Result<Frontmatter> {
+        Ok(Frontmatter {
+            url: Url::parse("https://example.invalid/pad")?,
+            title: Some("Pad".into()),
+        })
     }
 
     struct TestArchiveRepo {
@@ -329,25 +279,6 @@ archive_root = "example"
     }
 
     #[tokio::test]
-    async fn write_document_commits_and_pushes_each_change() -> Result<()> {
-        let mut archive = TestArchiveRepo::new().await?;
-
-        archive
-            .legacy_write_document(&sample_node("# Pad\n\nFirst\n"))
-            .await
-            .unwrap();
-        assert_eq!(commit_count(archive.remote(), "main"), 2);
-
-        archive
-            .legacy_write_document(&sample_node("# Pad\n\nSecond\n"))
-            .await
-            .unwrap();
-        assert_eq!(commit_count(archive.remote(), "main"), 3);
-
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn accepts_existing_frontmatter_and_preserves_invalid_files() -> Result<()> {
         let archive = TestArchiveRepo::new().await?;
         let metadata = Frontmatter {
@@ -427,15 +358,14 @@ archive_root = "example"
 
     #[tokio::test]
     async fn delete_document_commits_and_pushes_removals() -> Result<()> {
-        let mut archive = TestArchiveRepo::new().await?;
+        let archive = TestArchiveRepo::new().await?;
 
         archive
-            .legacy_write_document(&sample_node("# Pad\n\nFirst\n"))
-            .await
-            .unwrap();
+            .write_document("pads/pad.md", sample_frontmatter()?, "# Pad\n\nFirst\n")
+            .await?;
         assert_eq!(commit_count(archive.remote(), "main"), 2);
 
-        archive.delete_document("pads/pad.md").await.unwrap();
+        archive.delete_document("pads/pad.md").await?;
         assert_eq!(commit_count(archive.remote(), "main"), 3);
 
         Ok(())

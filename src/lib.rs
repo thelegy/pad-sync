@@ -7,6 +7,4 @@ pub mod link_store;
 pub mod platform;
 pub mod supervisor;
 
-pub(crate) mod legacy;
-
 pub use app::run;

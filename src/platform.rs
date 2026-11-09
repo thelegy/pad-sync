@@ -8,6 +8,7 @@ use serde::Deserialize;
 use std::collections::BinaryHeap;
 use std::collections::binary_heap::PeekMut;
 use std::ops::{Deref, DerefMut};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
@@ -27,6 +28,52 @@ pub struct PlatformInfo {
     // pub domain_gap_secs: u64,
     // #[serde(default = "default_max_backoff_secs")]
     // pub max_backoff_secs: u64,
+}
+
+impl PlatformInfo {
+    pub fn archive_path(&self, url: &Url) -> PathBuf {
+        let mut path = PathBuf::from(&self.archive_root);
+        let mut segments: Vec<String> = url
+            .path_segments()
+            .map(|segments| {
+                segments
+                    .filter(|segment| !segment.is_empty())
+                    .map(sanitize_segment)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if segments.is_empty() {
+            segments.push("index".to_string());
+        }
+
+        for segment in segments.iter().take(segments.len().saturating_sub(1)) {
+            path.push(segment);
+        }
+
+        let mut filename = segments
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "index".to_string());
+        if let Some(query) = url.query() {
+            filename.push_str("__q_");
+            filename.push_str(&sanitize_segment(query));
+        }
+        filename.push_str(".md");
+        path.push(filename);
+        path
+    }
+}
+
+fn sanitize_segment(segment: &str) -> String {
+    segment
+        .chars()
+        .map(|ch| match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
+            ch if ch.is_control() => '_',
+            other => other,
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -77,7 +124,7 @@ pub struct Scheduler {
     work_receiver: mpsc::UnboundedReceiver<Workload>,
     backend: Arc<AnyPadBackend>,
     repo: Arc<ArchiveRepo>,
-    archive_root: String,
+    platform: PlatformInfo,
 }
 impl Scheduler {
     pub fn new(
@@ -85,7 +132,7 @@ impl Scheduler {
         work_receiver: mpsc::UnboundedReceiver<Workload>,
         backend: Arc<AnyPadBackend>,
         repo: Arc<ArchiveRepo>,
-        archive_root: String,
+        platform: PlatformInfo,
     ) -> Self {
         let heap: BinaryHeap<FetchJob> = BinaryHeap::new();
         Self {
@@ -94,7 +141,7 @@ impl Scheduler {
             work_receiver,
             backend,
             repo,
-            archive_root,
+            platform,
         }
     }
     pub async fn run(mut self) -> Result<()> {
@@ -116,11 +163,7 @@ impl Scheduler {
         log::info!("Run job: {:?}", job);
         let (frontmatter, content) = self.backend.fetch(&job.url).await?;
         log::debug!("Fetched: ({}) {:?}", content.len(), frontmatter);
-        let path = crate::legacy::graph::archive_path_for_url(
-            std::path::Path::new(""),
-            &self.archive_root,
-            &job.url,
-        )?;
+        let path = self.platform.archive_path(&job.url);
         self.repo
             .write_document(path, frontmatter, &content)
             .await?;
@@ -181,7 +224,7 @@ impl Platform {
             work_receiver,
             backend.clone(),
             repo.clone(),
-            info.archive_root.clone(),
+            info.clone(),
         );
         supervisor.spawn(scheduler.run())?;
         Ok(Platform {
@@ -311,5 +354,30 @@ impl Platforms {
         {
             log::warn!("Failed to remove monitored_url: {}", e);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_paths_preserve_layout() -> Result<()> {
+        let platform = PlatformInfo {
+            name: "example".into(),
+            match_regex: "^https://example.invalid/".into(),
+            archive_root: "example".into(),
+        };
+        for (url, expected) in [
+            ("https://example.invalid/a/b?c=d", "example/a/b__q_c=d.md"),
+            ("https://example.invalid/", "example/index.md"),
+            ("https://example.invalid/a:b", "example/a_b.md"),
+        ] {
+            assert_eq!(
+                platform.archive_path(&Url::parse(url)?),
+                PathBuf::from(expected)
+            );
+        }
+        Ok(())
     }
 }
