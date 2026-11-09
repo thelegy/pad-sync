@@ -57,16 +57,28 @@ This is not a general event bus. Most coordination is plain async function calls
 
 Each platform scheduler compares fetched frontmatter and Markdown with the archive on disk.
 New or changed documents are written, committed, and pushed under the archive write lock;
-identical documents leave the file untouched. Each document starts with a five-second
-poll interval. Unchanged content and document-specific errors (including 404) double
-its interval from five seconds up to a maximum of seven days. New or changed content
-resets it to five seconds. Platform failures and archive write failures preserve the
-existing document interval. Failed retrievals leave archived content unchanged.
+identical documents leave the file untouched. Document intervals are derived from the
+last change's Git committer timestamp and shortest link distance from any root; there
+is no document attempt counter. Startup reads those timestamps from each archived
+file's latest commit. Successful writes refresh them from Git. Unchanged content and
+retrieval errors leave the change timestamp intact, so checks become less frequent
+as content ages.
 
-The scheduler waits until both the document's next check and the platform cooldown
-permit a fetch. One stable or missing document does not delay other documents.
-Document scheduling uses monotonic time and is kept only in memory; removing a URL
-forgets its interval, and restart or re-adding it starts fresh.
+The initial policy uses one quarter of content age multiplied by `min(depth + 1, 32)`.
+The same multiplier scales a five-second minimum and a seven-day / 32 maximum, keeping
+roots more frequent even at the cap. The deepest documents can reach seven days.
+This formula is provisional. URLs without Git history use platform startup time as
+the age baseline; their history cannot be recovered after restart.
+
+The scheduler waits until both the document deadline and platform cooldown permit a
+fetch. Deadlines use monotonic time; age uses wall time for comparison with Git.
+Only pending deadlines and platform failure state are ephemeral.
+
+Successful fetches parse outgoing links into `LinkStore`, including unchanged fetches.
+New links are scheduled, removed links stop being monitored when unreachable, and
+shortest depths are recomputed across all roots. Graph updates wake platform schedulers
+to adjust queued deadlines. Failed retrievals preserve the previous outgoing links.
+Archive deletion for unreachable pages is not yet wired into these graph updates.
 
 Each platform has an independent cooldown gating all its queued documents. Connection,
 timeout, request transport, and response body transport errors, HTTP 408/429, and HTTP
@@ -76,7 +88,6 @@ HTTP errors (including 404), invalid pad payloads, and archive write failures do
 increase platform backoff. Fetch logs include URL, platform, failure scope, delay, and
 cause. HTTP requests time out after 30 seconds. Cooldowns use monotonic time, remain
 in memory, and allow workload updates and cancellation while waiting.
-Updating graph links after a fetch remains future work.
 
 `serve` runs continuously until Ctrl+C, cancellation, or a supervised task failure;
 there is no automatic shutdown timer.

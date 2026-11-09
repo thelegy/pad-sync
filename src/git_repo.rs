@@ -67,6 +67,32 @@ impl GitRepo {
             .map(|_| ())
     }
 
+    pub async fn last_change(
+        &self,
+        rel_path: impl AsRef<Path>,
+    ) -> Result<Option<std::time::SystemTime>> {
+        let path = rel_path
+            .as_ref()
+            .to_str()
+            .context("archive path is not UTF-8")?;
+        let output = self
+            .unchecked_run_git_ok("git log", ["log", "-1", "--format=%ct", "--", path])
+            .await?;
+        let timestamp = String::from_utf8(output.stdout)?;
+        if timestamp.trim().is_empty() {
+            return Ok(None);
+        }
+        let seconds = timestamp
+            .trim()
+            .parse::<u64>()
+            .context("invalid git commit timestamp")?;
+        Ok(Some(
+            std::time::UNIX_EPOCH
+                .checked_add(std::time::Duration::from_secs(seconds))
+                .context("git timestamp exceeds clock range")?,
+        ))
+    }
+
     pub async fn read_file(&self, rel_path: impl AsRef<Path>) -> Result<String> {
         Ok(fs::read_to_string(self.0.join(rel_path)).await?)
     }

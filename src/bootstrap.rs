@@ -36,19 +36,20 @@ pub async fn bootstrap(
             move |url| platforms.remove_monitored_url(url)
         },
     );
+    platforms
+        .graph
+        .store
+        .set(Arc::downgrade(&link_store))
+        .map_err(|_| anyhow::anyhow!("graph already initialized"))?;
     let mut bootstrap_links = vec![];
     {
-        // let repo = repo.read().await;
-
         for (metadata, urls) in repo.read_documents(&platforms, "*.md").await? {
             let link = link_store.get_link(&metadata.url)?;
             link.set_links(&urls.unwrap_or_default())?;
             bootstrap_links.push(link);
         }
     }
-    // todo!("Arm the callbacks");
     drop(bootstrap_links);
-    // todo!()
     Ok(PadSync {
         _repo: repo,
         _link_store: link_store,

@@ -1,6 +1,6 @@
 use anyhow::{Result, anyhow};
 use derive_more::Debug;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use url::Url;
@@ -264,6 +264,33 @@ impl LinkStore {
         }
         self.callbacks.unlink(&link.url);
     }
+    pub fn update_document_links(&self, url: &Url, urls: &[Url]) -> Result<()> {
+        if let Some(link) = self.get_all_links()?.get(url) {
+            link.set_links(urls)?;
+        }
+        self.cleanup_non_reachable_links()
+    }
+
+    /// Shortest link distance from any root; cycles and unreachable nodes are excluded.
+    pub fn depths(&self) -> Result<HashMap<Url, u32>> {
+        let mut depths = HashMap::new();
+        let mut queue = VecDeque::new();
+        for link in self.roots.values() {
+            depths.insert(link.url.clone(), 0u32);
+            queue.push_back(link.clone());
+        }
+        while let Some(link) = queue.pop_front() {
+            let depth = depths.get(&link.url).copied().unwrap_or_default();
+            for child in link.lock_links()?.values() {
+                if !depths.contains_key(&child.url) {
+                    depths.insert(child.url.clone(), depth.saturating_add(1));
+                    queue.push_back(child.clone());
+                }
+            }
+        }
+        Ok(depths)
+    }
+
     pub fn cleanup_non_reachable_links(&self) -> Result<()> {
         fn was_visited(visited_row: &[Arc<Link>], link: &Arc<Link>) -> bool {
             visited_row
@@ -316,6 +343,25 @@ mod tests {
 
     fn locked_urls(events: &CallbackEvents) -> MutexGuard<'_, Vec<Url>> {
         events.lock().unwrap()
+    }
+
+    #[test]
+    fn live_links_update_shortest_depths_and_reachability() -> Result<()> {
+        let root = Url::parse("https://example.invalid/root")?;
+        let child = Url::parse("https://example.invalid/child")?;
+        let leaf = Url::parse("https://example.invalid/leaf")?;
+        let store = LinkStore::new(std::slice::from_ref(&root), |_| {}, |_| {});
+        store.update_document_links(&root, std::slice::from_ref(&child))?;
+        store.update_document_links(&child, std::slice::from_ref(&leaf))?;
+        store.update_document_links(&leaf, std::slice::from_ref(&root))?;
+        assert_eq!(store.depths()?.get(&root), Some(&0));
+        assert_eq!(store.depths()?.get(&leaf), Some(&2));
+        store.update_document_links(&root, &[child.clone(), leaf.clone()])?;
+        assert_eq!(store.depths()?.get(&leaf), Some(&1));
+        store.update_document_links(&root, &[])?;
+        assert_eq!(store.depths()?.len(), 1);
+        assert_eq!(store.get_all_links()?.len(), 1);
+        Ok(())
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use crate::archive_repo::ArchiveRepo;
 use crate::backends::{AnyPadBackend, BackendRegistry, FailureScope, PadBackend, failure_scope};
+use crate::link_store::LinkStore;
 use crate::supervisor::SupervisorHandle;
 use anyhow::{Result, anyhow};
 use futures::future::pending;
@@ -9,8 +10,8 @@ use std::collections::BinaryHeap;
 use std::collections::binary_heap::PeekMut;
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
 use tokio::{select, time};
 use tokio_util::sync::CancellationToken;
@@ -87,21 +88,19 @@ pub struct FetchJob {
     url: Url,
     scheduled_time: time::Instant,
     interval: Duration,
+    last_change: SystemTime,
+    last_check: time::Instant,
+    checked_at: SystemTime,
 }
 impl FetchJob {
     pub fn time_until_scheduled(&self) -> Duration {
         self.scheduled_time
             .saturating_duration_since(time::Instant::now())
     }
-    fn reschedule(&mut self, outcome: FetchOutcome) -> Result<()> {
-        self.interval = match outcome {
-            FetchOutcome::Changed => POLL_INTERVAL,
-            FetchOutcome::Unchanged | FetchOutcome::DocumentFailure => {
-                self.interval.saturating_mul(2).min(MAX_DOCUMENT_BACKOFF)
-            }
-            FetchOutcome::PlatformFailure | FetchOutcome::ArchiveFailure => self.interval,
-        };
-        self.scheduled_time = time::Instant::now()
+    fn reschedule(&mut self, depth: u32) -> Result<()> {
+        self.interval = document_interval(self.last_change, self.checked_at, depth);
+        self.scheduled_time = self
+            .last_check
             .checked_add(self.interval)
             .ok_or_else(|| anyhow!("document schedule exceeds clock range"))?;
         Ok(())
@@ -127,6 +126,24 @@ impl Ord for FetchJob {
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_PLATFORM_BACKOFF: Duration = Duration::from_secs(300);
 const MAX_DOCUMENT_BACKOFF: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+// Initial policy: one quarter of content age, scaled by root distance.
+// Depth also scales the bounds so roots stay more frequent even at the cap.
+fn document_interval(last_change: SystemTime, now: SystemTime, depth: u32) -> Duration {
+    let factor = depth.saturating_add(1).min(32);
+    let age = now.duration_since(last_change).unwrap_or_default();
+    age.div_f64(4.0)
+        .saturating_mul(factor)
+        .max(POLL_INTERVAL.saturating_mul(factor))
+        .min(MAX_DOCUMENT_BACKOFF.div_f64(32.0).saturating_mul(factor))
+}
+
+#[derive(Debug, Default)]
+pub struct GraphContext {
+    pub store: OnceLock<Weak<LinkStore>>,
+    changed: tokio::sync::Notify,
+}
+type SharedGraph = Arc<GraphContext>;
 
 #[derive(Debug, Clone, Copy)]
 enum FetchOutcome {
@@ -171,6 +188,8 @@ pub struct Scheduler {
     repo: Arc<ArchiveRepo>,
     platform: PlatformInfo,
     backoff: PlatformBackoff,
+    graph: SharedGraph,
+    started_at: SystemTime,
 }
 impl Scheduler {
     pub fn new(
@@ -189,6 +208,8 @@ impl Scheduler {
             repo,
             platform,
             backoff: PlatformBackoff::default(),
+            graph: Arc::default(),
+            started_at: SystemTime::now(),
         }
     }
     pub async fn run(mut self) -> Result<()> {
@@ -196,7 +217,28 @@ impl Scheduler {
             let Some(outcome) = self.fetch(&job).await else {
                 break;
             };
-            job.reschedule(outcome)?;
+            job.last_check = time::Instant::now();
+            job.checked_at = SystemTime::now();
+            if matches!(outcome, FetchOutcome::Changed) {
+                job.last_change = self
+                    .repo
+                    .repo
+                    .read()
+                    .await
+                    .last_change(self.platform.archive_path(&job.url))
+                    .await?
+                    .unwrap_or_else(SystemTime::now);
+            }
+            let depth = self
+                .graph
+                .store
+                .get()
+                .and_then(Weak::upgrade)
+                .map(|graph| graph.depths())
+                .transpose()?
+                .and_then(|depths| depths.get(&job.url).copied())
+                .unwrap_or_default();
+            job.reschedule(depth)?;
             log::debug!(
                 "Rescheduled {} after {:?} ({outcome:?})",
                 job.url,
@@ -216,8 +258,24 @@ impl Scheduler {
         Some(match snapshot {
             Ok((frontmatter, content)) => {
                 self.backoff.record(None);
+                let links = self.backend.parse_links(&job.url, &content);
                 let path = self.platform.archive_path(&job.url);
-                match self.repo.write_document(path, frontmatter, &content).await {
+                let written = self.repo.write_document(path, frontmatter, &content).await;
+                if written.is_ok() {
+                    if let Some(graph) = self.graph.store.get().and_then(Weak::upgrade) {
+                        let update = (|| -> Result<()> {
+                            let links = links?;
+                            graph.update_document_links(&job.url, &links)
+                        })();
+                        match update {
+                            Ok(()) => self.graph.changed.notify_waiters(),
+                            Err(error) => {
+                                log::warn!("Graph update failed for {}: {error:#}", job.url)
+                            }
+                        }
+                    }
+                }
+                match written {
                     Ok(true) => FetchOutcome::Changed,
                     Ok(false) => FetchOutcome::Unchanged,
                     Err(error) => {
@@ -242,7 +300,7 @@ impl Scheduler {
             }
         })
     }
-    fn process_workload(&mut self, workload: Workload) {
+    async fn process_workload(&mut self, workload: Workload) -> Result<()> {
         match workload {
             Workload::Add(url) => {
                 if self.heap.iter().all(|x| x.url != url) {
@@ -250,20 +308,53 @@ impl Scheduler {
                         time::Instant::now().checked_add(Duration::from_secs(1))
                     else {
                         log::warn!("Unable to schedule {}: clock range exceeded", url);
-                        return;
+                        return Ok(());
                     };
+                    let last_change = self
+                        .repo
+                        .repo
+                        .read()
+                        .await
+                        .last_change(self.platform.archive_path(&url))
+                        .await?
+                        .unwrap_or(self.started_at);
                     self.heap.push(FetchJob {
                         url,
                         scheduled_time,
                         interval: POLL_INTERVAL,
+                        last_change,
+                        last_check: time::Instant::now(),
+                        checked_at: SystemTime::now(),
                     });
                 }
             }
             Workload::Remove(url) => self.heap.retain(|x| x.url != url),
         }
+        Ok(())
     }
     async fn next_job(&mut self) -> Option<FetchJob> {
         loop {
+            if let Some(graph) = self.graph.store.get().and_then(Weak::upgrade) {
+                match graph.depths() {
+                    Ok(depths) => {
+                        let jobs = std::mem::take(&mut self.heap);
+                        for mut job in jobs {
+                            if let Some(depth) = depths.get(&job.url) {
+                                job.interval =
+                                    document_interval(job.last_change, job.checked_at, *depth);
+                                if let Some(next) = job.last_check.checked_add(job.interval) {
+                                    job.scheduled_time = next;
+                                    self.heap.push(job);
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        log::error!("Failed to read graph depths: {error:#}");
+                        return None;
+                    }
+                }
+            }
             let next_job = async {
                 let Some(job) = self.heap.peek_mut() else {
                     return pending().await;
@@ -275,7 +366,13 @@ impl Scheduler {
             select! {
                 biased;
                 _ = self.token.cancelled() => return None,
-                Some(workload) = self.work_receiver.recv() => self.process_workload(workload),
+                _ = self.graph.changed.notified() => {},
+                Some(workload) = self.work_receiver.recv() => {
+                    if let Err(error) = self.process_workload(workload).await {
+                        log::error!("Failed to schedule document: {error:#}");
+                        self.token.cancel();
+                    }
+                },
                 job = next_job => return Some(job),
             }
         }
@@ -294,17 +391,19 @@ impl Platform {
         repo: &Arc<ArchiveRepo>,
         registry: &BackendRegistry,
         config: PlatformConfig,
+        graph: SharedGraph,
     ) -> Result<Self> {
         let backend = registry.backend_for_kind(&config.kind)?;
         let info = config.info;
         let (work_sender, work_receiver) = mpsc::unbounded_channel();
-        let scheduler = Scheduler::new(
+        let mut scheduler = Scheduler::new(
             supervisor.token().clone(),
             work_receiver,
             backend.clone(),
             repo.clone(),
             info.clone(),
         );
+        scheduler.graph = graph;
         supervisor.spawn(scheduler.run())?;
         Ok(Platform {
             backend,
@@ -339,6 +438,7 @@ pub struct Platforms {
     regexes: RegexSet,
     work_sender: mpsc::UnboundedSender<Workload>,
     cancellation_token: CancellationToken,
+    pub graph: SharedGraph,
 }
 impl DerefMut for Platforms {
     fn deref_mut(&mut self) -> &mut Self::Target {
@@ -358,9 +458,10 @@ impl Platforms {
         platform_configs: Vec<PlatformConfig>,
     ) -> Result<Arc<Self>> {
         let registry = &repo.registry;
+        let graph: SharedGraph = Arc::default();
         let platforms: Arc<[_]> = platform_configs
             .into_iter()
-            .map(|config| Platform::new(supervisor, repo, registry, config))
+            .map(|config| Platform::new(supervisor, repo, registry, config, graph.clone()))
             .collect::<Result<_>>()?;
         let regexes = platforms.iter().map(|x| &x.info.match_regex);
         let regexes = RegexSet::new(regexes)?;
@@ -371,6 +472,7 @@ impl Platforms {
             regexes,
             work_sender,
             cancellation_token,
+            graph,
         });
 
         supervisor.spawn({
@@ -440,42 +542,28 @@ impl Platforms {
 mod tests {
     use super::*;
 
-    #[tokio::test(start_paused = true)]
-    async fn document_backoff_tracks_stability_and_errors() -> Result<()> {
-        let mut job = FetchJob {
-            url: Url::parse("https://example.invalid/stable")?,
-            scheduled_time: time::Instant::now(),
-            interval: POLL_INTERVAL,
-        };
-        for (outcome, seconds) in [
-            (FetchOutcome::Unchanged, 10),
-            (FetchOutcome::DocumentFailure, 20),
-            (FetchOutcome::Unchanged, 40),
-            (FetchOutcome::DocumentFailure, 80),
-            (FetchOutcome::Unchanged, 160),
-            (FetchOutcome::DocumentFailure, 320),
-            (FetchOutcome::Unchanged, 640),
-            (FetchOutcome::Unchanged, 1_280),
-            (FetchOutcome::Unchanged, 2_560),
-            (FetchOutcome::Unchanged, 5_120),
-            (FetchOutcome::Unchanged, 10_240),
-            (FetchOutcome::Unchanged, 20_480),
-            (FetchOutcome::Unchanged, 40_960),
-            (FetchOutcome::Unchanged, 81_920),
-            (FetchOutcome::DocumentFailure, 163_840),
-            (FetchOutcome::DocumentFailure, 327_680),
-            (FetchOutcome::DocumentFailure, 604_800),
-            (FetchOutcome::Unchanged, 604_800),
-            (FetchOutcome::PlatformFailure, 604_800),
-            (FetchOutcome::ArchiveFailure, 604_800),
-            (FetchOutcome::Changed, 5),
-            (FetchOutcome::Unchanged, 10),
-        ] {
-            job.reschedule(outcome)?;
-            assert_eq!(job.time_until_scheduled(), Duration::from_secs(seconds));
-            time::advance(Duration::from_secs(seconds)).await;
-            assert_eq!(job.time_until_scheduled(), Duration::ZERO);
-        }
+    #[test]
+    fn document_policy_uses_age_and_depth_without_attempt_history() -> Result<()> {
+        let changed = std::time::UNIX_EPOCH;
+        let now = changed
+            .checked_add(Duration::from_secs(3600))
+            .ok_or_else(|| anyhow!("clock range"))?;
+        assert_eq!(document_interval(changed, now, 0), Duration::from_secs(900));
+        assert_eq!(
+            document_interval(changed, now, 2),
+            Duration::from_secs(2700)
+        );
+        assert_eq!(document_interval(now, now, 0), POLL_INTERVAL);
+        assert_eq!(document_interval(now, now, 2), POLL_INTERVAL * 3);
+        assert_eq!(document_interval(now, changed, 0), POLL_INTERVAL);
+        let old = changed
+            .checked_add(Duration::from_secs(365 * 24 * 3600))
+            .ok_or_else(|| anyhow!("clock range"))?;
+        assert!(document_interval(changed, old, 0) < document_interval(changed, old, 2));
+        assert_eq!(
+            document_interval(changed, old, u32::MAX),
+            MAX_DOCUMENT_BACKOFF
+        );
         Ok(())
     }
 
@@ -524,6 +612,9 @@ mod tests {
                 url: url.clone(),
                 scheduled_time: time::Instant::now(),
                 interval: POLL_INTERVAL,
+                last_change: SystemTime::now(),
+                last_check: time::Instant::now(),
+                checked_at: SystemTime::now(),
             });
         }
         scheduler.backoff.record(Some(FailureScope::Platform));
@@ -538,35 +629,6 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::from_secs(20));
         assert!(scheduler.heap.is_empty());
 
-        // A stable document must not delay another document on the same platform.
-        let mut stable = FetchJob {
-            url: Url::parse("https://example.invalid/stable")?,
-            scheduled_time: time::Instant::now(),
-            interval: POLL_INTERVAL,
-        };
-        stable.reschedule(FetchOutcome::Unchanged)?;
-        stable.reschedule(FetchOutcome::DocumentFailure)?;
-        let mut changed = FetchJob {
-            url: Url::parse("https://example.invalid/changed")?,
-            scheduled_time: time::Instant::now(),
-            interval: MAX_DOCUMENT_BACKOFF,
-        };
-        changed.reschedule(FetchOutcome::Changed)?;
-        scheduler.heap.extend([stable, changed]);
-        scheduler.backoff.record(None);
-        let started = time::Instant::now();
-        let next = scheduler
-            .next_job()
-            .await
-            .ok_or_else(|| anyhow!("missing changed job"))?;
-        assert_eq!(next.url.path(), "/changed");
-        assert_eq!(started.elapsed(), POLL_INTERVAL);
-        let next = scheduler
-            .next_job()
-            .await
-            .ok_or_else(|| anyhow!("missing stable job"))?;
-        assert_eq!(next.url.path(), "/stable");
-        assert_eq!(started.elapsed(), Duration::from_secs(20));
         sender.send(Workload::Add(Url::parse("https://example.invalid/new")?))?;
         token.cancel();
         assert!(scheduler.next_job().await.is_none());

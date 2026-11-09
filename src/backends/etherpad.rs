@@ -48,11 +48,16 @@ impl PadBackend for EtherpadBackend {
     }
 
     fn parse_links(&self, url: &Url, content: &str) -> Result<Vec<Url>> {
-        static LINK_RE: OnceLock<Regex> = OnceLock::new();
-        static URL_RE: OnceLock<Regex> = OnceLock::new();
-        let link_regex = LINK_RE.get_or_init(|| Regex::new(r"\[[^\]]+\]\(([^\)\s]+)\)").unwrap());
-        let url_regex =
-            URL_RE.get_or_init(|| Regex::new(r#"(?i)\bhttps?://[^\s<>()\[\]{}"']+"#).unwrap());
+        static LINK_RE: OnceLock<std::result::Result<Regex, regex::Error>> = OnceLock::new();
+        static URL_RE: OnceLock<std::result::Result<Regex, regex::Error>> = OnceLock::new();
+        let link_regex = LINK_RE.get_or_init(|| Regex::new(r"\[[^\]]+\]\(([^\)\s]+)\)"));
+        let url_regex = URL_RE.get_or_init(|| Regex::new(r#"(?i)\bhttps?://[^\s<>()\[\]{}"']+"#));
+        let link_regex = link_regex
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("invalid link regex: {error}"))?;
+        let url_regex = url_regex
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("invalid URL regex: {error}"))?;
         let mut links = Vec::new();
         for captures in link_regex.captures_iter(content) {
             if let Some(raw) = captures.get(1) {

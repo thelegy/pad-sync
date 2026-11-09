@@ -229,6 +229,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconstructs_last_change_from_git() -> Result<()> {
+        let archive = TestArchiveRepo::new().await?;
+        archive
+            .write_document("pads/pad.md", sample_frontmatter()?, "Body\n")
+            .await?;
+        let expected = String::from_utf8(
+            git(
+                archive.path(),
+                &["log", "-1", "--format=%ct", "--", "pads/pad.md"],
+            )
+            .stdout,
+        )?;
+        let expected = std::time::UNIX_EPOCH
+            .checked_add(std::time::Duration::from_secs(expected.trim().parse()?))
+            .context("clock range")?;
+        let reopened = ArchiveRepo::new(archive.path()).await?;
+        assert_eq!(
+            reopened
+                .repo
+                .read()
+                .await
+                .last_change("pads/pad.md")
+                .await?,
+            Some(expected)
+        );
+        assert_eq!(
+            reopened
+                .repo
+                .read()
+                .await
+                .last_change("pads/missing.md")
+                .await?,
+            None
+        );
+        assert!(
+            !reopened
+                .write_document("pads/pad.md", sample_frontmatter()?, "Body\n")
+                .await?
+        );
+        assert_eq!(
+            reopened
+                .repo
+                .read()
+                .await
+                .last_change("pads/pad.md")
+                .await?,
+            Some(expected)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn loads_roots() -> Result<()> {
         let archive = TestArchiveRepo::new().await?;
 
