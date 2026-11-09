@@ -1,5 +1,5 @@
 use crate::archive_repo::ArchiveRepo;
-use crate::backends::{AnyPadBackend, BackendRegistry, PadBackend};
+use crate::backends::{AnyPadBackend, BackendRegistry, FailureScope, PadBackend, failure_scope};
 use crate::supervisor::SupervisorHandle;
 use anyhow::{Result, anyhow};
 use futures::future::pending;
@@ -22,12 +22,6 @@ pub struct PlatformInfo {
     #[serde(rename = "match")]
     pub match_regex: String,
     pub archive_root: String,
-    // #[serde(default = "default_poll_interval_secs")]
-    // pub poll_interval_secs: u64,
-    // #[serde(default = "default_domain_gap_secs")]
-    // pub domain_gap_secs: u64,
-    // #[serde(default = "default_max_backoff_secs")]
-    // pub max_backoff_secs: u64,
 }
 
 impl PlatformInfo {
@@ -117,6 +111,34 @@ impl Ord for FetchJob {
     }
 }
 
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_PLATFORM_BACKOFF: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Default)]
+struct PlatformBackoff {
+    delay: Duration,
+    last_attempt: Option<time::Instant>,
+}
+impl PlatformBackoff {
+    fn record(&mut self, scope: Option<FailureScope>) {
+        self.delay = match scope {
+            Some(FailureScope::Platform) => self
+                .delay
+                .saturating_mul(2)
+                .max(POLL_INTERVAL * 2)
+                .min(MAX_PLATFORM_BACKOFF),
+            _ => POLL_INTERVAL,
+        };
+        self.last_attempt = Some(time::Instant::now());
+    }
+
+    fn remaining(&self) -> Duration {
+        self.last_attempt
+            .map(|attempt| self.delay.saturating_sub(attempt.elapsed()))
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Debug)]
 pub struct Scheduler {
     token: CancellationToken,
@@ -125,6 +147,7 @@ pub struct Scheduler {
     backend: Arc<AnyPadBackend>,
     repo: Arc<ArchiveRepo>,
     platform: PlatformInfo,
+    backoff: PlatformBackoff,
 }
 impl Scheduler {
     pub fn new(
@@ -142,32 +165,47 @@ impl Scheduler {
             backend,
             repo,
             platform,
+            backoff: PlatformBackoff::default(),
         }
     }
     pub async fn run(mut self) -> Result<()> {
         while let Some(job) = self.next_job().await {
-            if let Err(err) = self.fetch(&job).await {
-                log::warn!("Error fetching: {:?}", err);
-            }
+            self.fetch(&job).await;
             self.heap.push(FetchJob {
                 url: job.url,
-                scheduled_time: SystemTime::now() + Duration::from_secs(5),
+                scheduled_time: SystemTime::now() + POLL_INTERVAL,
             });
-            self.token
-                .run_until_cancelled(time::sleep(Duration::from_secs(5)))
-                .await;
         }
         Ok(())
     }
-    async fn fetch(&mut self, job: &FetchJob) -> Result<()> {
+    async fn fetch(&mut self, job: &FetchJob) {
         log::info!("Run job: {:?}", job);
-        let (frontmatter, content) = self.backend.fetch(&job.url).await?;
-        log::debug!("Fetched: ({}) {:?}", content.len(), frontmatter);
-        let path = self.platform.archive_path(&job.url);
-        self.repo
-            .write_document(path, frontmatter, &content)
-            .await?;
-        Ok(())
+        let snapshot = self
+            .token
+            .run_until_cancelled(self.backend.fetch(&job.url))
+            .await;
+        let Some(snapshot) = snapshot else {
+            return;
+        };
+        match snapshot {
+            Ok((frontmatter, content)) => {
+                self.backoff.record(None);
+                let path = self.platform.archive_path(&job.url);
+                if let Err(error) = self.repo.write_document(path, frontmatter, &content).await {
+                    log::warn!("Archive write failed for {}: {error:#}", job.url);
+                }
+            }
+            Err(error) => {
+                let scope = failure_scope(&error);
+                self.backoff.record(Some(scope));
+                log::warn!(
+                    "Fetch failed for {} on platform {} ({scope:?}); platform delay {:?}: {error:#}",
+                    job.url,
+                    self.platform.name,
+                    self.backoff.delay,
+                );
+            }
+        }
     }
     fn process_workload(&mut self, workload: Workload) {
         match workload {
@@ -190,7 +228,7 @@ impl Scheduler {
                     return pending().await;
                 };
 
-                time::sleep(job.time_until_scheduled()).await;
+                time::sleep(job.time_until_scheduled().max(self.backoff.remaining())).await;
                 PeekMut::pop(job)
             };
             select! {
@@ -360,6 +398,69 @@ impl Platforms {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn platform_backoff_doubles_caps_and_resets() {
+        let mut backoff = PlatformBackoff::default();
+        assert_eq!(backoff.remaining(), Duration::ZERO);
+        for seconds in [10, 20, 40, 80, 160, 300, 300] {
+            backoff.record(Some(FailureScope::Platform));
+            assert_eq!(backoff.remaining(), Duration::from_secs(seconds));
+            time::advance(Duration::from_secs(seconds)).await;
+            assert_eq!(backoff.remaining(), Duration::ZERO);
+        }
+        backoff.record(Some(FailureScope::Document));
+        assert_eq!(backoff.remaining(), POLL_INTERVAL);
+        backoff.record(Some(FailureScope::Platform));
+        assert_eq!(backoff.remaining(), Duration::from_secs(10));
+        backoff.record(None);
+        assert_eq!(backoff.remaining(), POLL_INTERVAL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn platform_backoff_gates_all_jobs_and_accepts_removals() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let repo = Arc::new(ArchiveRepo {
+            repo: tokio::sync::RwLock::new(crate::git_repo::GitRepo::new(root.path())?),
+            registry: Arc::default(),
+        });
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let token = CancellationToken::new();
+        let mut scheduler = Scheduler::new(
+            token.clone(),
+            receiver,
+            repo.registry.backend_for_kind("etherpad")?,
+            repo,
+            PlatformInfo {
+                name: "example".into(),
+                match_regex: "example".into(),
+                archive_root: "example".into(),
+            },
+        );
+        let removed = Url::parse("https://example.invalid/removed")?;
+        let remaining = Url::parse("https://example.invalid/remaining")?;
+        for url in [&removed, &remaining] {
+            scheduler.heap.push(FetchJob {
+                url: url.clone(),
+                scheduled_time: SystemTime::now(),
+            });
+        }
+        scheduler.backoff.record(Some(FailureScope::Platform));
+        scheduler.backoff.record(Some(FailureScope::Platform));
+        sender.send(Workload::Remove(removed))?;
+        let started = time::Instant::now();
+        let job = scheduler
+            .next_job()
+            .await
+            .ok_or_else(|| anyhow!("missing job"))?;
+        assert_eq!(job.url, remaining);
+        assert_eq!(started.elapsed(), Duration::from_secs(20));
+        assert!(scheduler.heap.is_empty());
+        sender.send(Workload::Add(Url::parse("https://example.invalid/new")?))?;
+        token.cancel();
+        assert!(scheduler.next_job().await.is_none());
+        Ok(())
+    }
 
     #[test]
     fn archive_paths_preserve_layout() -> Result<()> {

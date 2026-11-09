@@ -57,9 +57,18 @@ This is not a general event bus. Most coordination is plain async function calls
 
 Each platform scheduler compares fetched frontmatter and Markdown with the archive on disk.
 New or changed documents are written, committed, and pushed under the archive write lock;
-identical documents leave the file untouched. Every attempt is rescheduled after five
-seconds, including failures, which leave archived content unchanged. Adaptive backoff
-and updating graph links after a fetch remain future work.
+identical documents leave the file untouched. Each document is rescheduled after five
+seconds, including failures, which leave archived content unchanged.
+
+Each platform has an independent cooldown gating all its queued documents. Connection,
+timeout, request transport, and response body transport errors, HTTP 408/429, and HTTP
+5xx increase that cooldown exponentially: 10, 20, 40, 80, 160, then at most 300 seconds.
+A successful fetch or document error resets it to the normal five-second gap. Other
+HTTP errors (including 404), invalid pad payloads, and archive write failures do not
+increase platform backoff. Fetch logs include URL, platform, failure scope, delay, and
+cause. HTTP requests time out after 30 seconds. Cooldowns use monotonic time, remain
+in memory, and allow workload updates and cancellation while waiting.
+Updating graph links after a fetch remains future work.
 
 `serve` runs continuously until Ctrl+C, cancellation, or a supervised task failure;
 there is no automatic shutdown timer.

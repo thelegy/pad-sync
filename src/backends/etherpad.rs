@@ -25,6 +25,7 @@ impl EtherpadBackend {
                 let response = self
                     .client
                     .get(export_url.as_str())
+                    .timeout(std::time::Duration::from_secs(30))
                     .send()
                     .await
                     .context("failed to fetch etherpad page")?;
