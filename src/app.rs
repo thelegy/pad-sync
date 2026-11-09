@@ -3,8 +3,6 @@ use crate::supervisor::Supervisor;
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
-use std::time::Duration;
-use tokio::time::sleep;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -49,21 +47,6 @@ pub async fn run() -> Result<()> {
         Command::Serve => {
             let supervisor = Supervisor::default();
             let _x = bootstrap(supervisor.handle(), &cli.archive_repo).await?;
-            let handle = supervisor.handle();
-            supervisor.handle().spawn({
-                async move {
-                    if handle
-                        .token()
-                        .run_until_cancelled(sleep(Duration::from_secs(30)))
-                        .await
-                        .is_some()
-                    {
-                        log::debug!("Cancel");
-                        handle.token().cancel();
-                    }
-                    Ok(())
-                }
-            })?;
             supervisor.run().await?;
             Ok(())
         }

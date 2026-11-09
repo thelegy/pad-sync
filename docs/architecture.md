@@ -60,3 +60,6 @@ New or changed documents are written, committed, and pushed under the archive wr
 identical documents leave the file untouched. Every attempt is rescheduled after five
 seconds, including failures, which leave archived content unchanged. Adaptive backoff
 and updating graph links after a fetch remain future work.
+
+`serve` runs continuously until Ctrl+C, cancellation, or a supervised task failure;
+there is no automatic shutdown timer.
