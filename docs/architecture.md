@@ -2,6 +2,11 @@
 
 `pad-sync` is a crawl-and-archive pipeline with three persistent concerns: discovering pad links, deciding what to refresh next, and writing snapshots into the archive git repository.
 
+A platform is a configured entry in `platforms.toml`, with a backend and a URL
+matching regex. Scheduling and backoff are scoped to that platform. There is no
+separate shared per-host limiter, so platforms matching the same host have
+independent cooldowns.
+
 ## Startup and supervision
 
 `app::run` creates a `Supervisor` and calls `bootstrap` before running supervised

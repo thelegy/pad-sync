@@ -5,9 +5,9 @@ A server that crawls different pads, builds a graph of known pads and archives t
 
 ## What matters
 
-- Parallel execution for different domains
-- Bounded Exponential backoffs per domain
-- Do not spam domains
+- Parallel execution for different platforms
+- Bounded exponential backoff per platform
+- Do not spam platforms
 - On startup the git is loaded into the graph
 - Failure to retrieve a known document is treated as no-change
 - Failure to retrieve a new document does not cause a git update
