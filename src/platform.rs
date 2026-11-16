@@ -148,6 +148,7 @@ fn document_interval(last_change: SystemTime, now: SystemTime, depth: u32) -> Du
 pub struct GraphContext {
     pub store: OnceLock<Weak<LinkStore>>,
     changed: tokio::sync::Notify,
+    pub ready: CancellationToken,
 }
 type SharedGraph = Arc<GraphContext>;
 
@@ -218,6 +219,11 @@ impl Scheduler {
         }
     }
     pub async fn run(mut self) -> Result<()> {
+        select! {
+            biased;
+            _ = self.token.cancelled() => return Ok(()),
+            _ = self.graph.ready.cancelled() => {},
+        }
         while let Some(mut job) = self.next_job().await? {
             let Some(outcome) = self.fetch(&job).await? else {
                 break;
@@ -332,7 +338,23 @@ impl Scheduler {
                     });
                 }
             }
-            Workload::Remove(url) => self.heap.retain(|x| x.url != url),
+            Workload::Remove(url) => {
+                if self.token.is_cancelled() {
+                    return Ok(());
+                }
+                // A queued removal may predate a new incoming link. A dropped
+                // graph (including shutdown) is not evidence of unreachability.
+                if let Some(graph) = self.graph.store.get().and_then(Weak::upgrade)
+                    && !graph.depths()?.contains_key(&url)
+                {
+                    self.heap.retain(|x| x.url != url);
+                    self.repo
+                        .delete_document(self.platform.archive_path(&url))
+                        .await?;
+                } else if self.graph.store.get().is_none() {
+                    self.heap.retain(|x| x.url != url);
+                }
+            }
         }
         Ok(())
     }
@@ -547,6 +569,74 @@ impl Platforms {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn removals_recheck_reachability_and_preserve_shutdown_archives() -> Result<()> {
+        let archive = crate::archive_repo::tests::TestArchiveRepo::new().await?;
+        let repo = Arc::new(ArchiveRepo::new(archive.path()).await?);
+        let root = Url::parse("https://example.invalid/root")?;
+        let child = Url::parse("https://example.invalid/child")?;
+        let graph = LinkStore::new(std::slice::from_ref(&root), |_| {}, |_| {});
+        let (_, receiver) = mpsc::unbounded_channel();
+        let mut scheduler = Scheduler::new(
+            CancellationToken::new(),
+            receiver,
+            repo.registry.backend_for_kind("etherpad")?,
+            repo.clone(),
+            PlatformInfo {
+                name: "example".into(),
+                match_regex: "example".into(),
+                archive_root: "example".into(),
+            },
+        );
+        scheduler.graph.store.set(Arc::downgrade(&graph)).unwrap();
+        let path = scheduler.platform.archive_path(&child);
+        repo.write_document(
+            &path,
+            crate::archive_repo::Frontmatter {
+                url: child.clone(),
+                title: None,
+            },
+            "body",
+        )
+        .await?;
+        graph.update_document_links(&root, std::slice::from_ref(&child))?;
+        scheduler
+            .process_workload(Workload::Remove(child.clone()))
+            .await?;
+        assert!(
+            archive.path().join(&path).exists(),
+            "re-added link must survive"
+        );
+        graph.update_document_links(&root, &[])?;
+        scheduler
+            .process_workload(Workload::Remove(child.clone()))
+            .await?;
+        assert!(!archive.path().join(&path).exists());
+        let remote_files = std::process::Command::new("git")
+            .arg("-C")
+            .arg(archive.remote())
+            .args(["ls-tree", "-r", "--name-only", "main"])
+            .output()?;
+        assert!(remote_files.status.success());
+        assert!(!String::from_utf8(remote_files.stdout)?.contains("child.md"));
+        repo.write_document(
+            &path,
+            crate::archive_repo::Frontmatter {
+                url: child.clone(),
+                title: None,
+            },
+            "body",
+        )
+        .await?;
+        scheduler.token.cancel();
+        scheduler.process_workload(Workload::Remove(child)).await?;
+        assert!(
+            archive.path().join(path).exists(),
+            "shutdown must preserve archives"
+        );
+        Ok(())
+    }
+
     #[test]
     fn disabled_platform_has_no_scheduler() -> Result<()> {
         let config: PlatformsFile = toml::from_str(
@@ -706,6 +796,7 @@ archive_root = "default"
             },
         );
         sender.send(Workload::Add(Url::parse("https://example.invalid/pad")?))?;
+        scheduler.graph.ready.cancel();
         supervisor.handle().spawn(scheduler.run())?;
         let error = supervisor.run().await.expect_err("scheduling must fail");
         assert!(format!("{error:#}").contains("git log"));

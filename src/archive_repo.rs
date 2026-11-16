@@ -140,7 +140,7 @@ impl ArchiveRepo {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::supervisor::Supervisor;
     use tempfile::{TempDir, tempdir};
@@ -173,7 +173,7 @@ mod tests {
         })
     }
 
-    struct TestArchiveRepo {
+    pub(crate) struct TestArchiveRepo {
         repo_path: TempDir,
         remote_path: TempDir,
         repo: ArchiveRepo,
@@ -226,6 +226,63 @@ mod tests {
         pub fn remote(&self) -> &Path {
             self.remote_path.as_ref()
         }
+    }
+
+    #[tokio::test]
+    async fn startup_deletes_orphans_and_disconnected_cycles() -> Result<()> {
+        let archive = TestArchiveRepo::new().await?;
+        fs::write(archive.path().join("roots.toml"), "roots = []\n").await?;
+        fs::write(
+            archive.path().join("platforms.toml"),
+            r#"
+[[platforms]]
+name = "example"
+kind = "etherpad"
+match = '^https://example\.invalid/.*$'
+archive_root = "example"
+"#,
+        )
+        .await?;
+        for (name, body) in [
+            ("orphan", "body"),
+            ("a", "[b](https://example.invalid/b)"),
+            ("b", "[a](https://example.invalid/a)"),
+        ] {
+            archive
+                .write_document(
+                    format!("example/{name}.md"),
+                    Frontmatter {
+                        url: Url::parse(&format!("https://example.invalid/{name}"))?,
+                        title: None,
+                    },
+                    body,
+                )
+                .await?;
+        }
+        let supervisor = Supervisor::default();
+        let service = crate::bootstrap::bootstrap(supervisor.handle(), archive.path()).await?;
+        let token = supervisor.handle().token().clone();
+        let observe = async {
+            let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    if commit_count(archive.remote(), "main") == 7 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            token.cancel();
+            result
+        };
+        let (observed, running) = tokio::join!(observe, supervisor.run());
+        observed?;
+        running?;
+        for name in ["orphan", "a", "b"] {
+            assert!(!archive.path().join(format!("example/{name}.md")).exists());
+        }
+        drop(service);
+        Ok(())
     }
 
     #[tokio::test]

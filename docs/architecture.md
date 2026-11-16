@@ -78,7 +78,10 @@ Successful fetches parse outgoing links into `LinkStore`, including unchanged fe
 New links are scheduled, removed links stop being monitored when unreachable, and
 shortest depths are recomputed across all roots. Graph updates wake platform schedulers
 to adjust queued deadlines. Failed retrievals preserve the previous outgoing links.
-Archive deletion for unreachable pages is not yet wired into these graph updates.
+Unreachable archives are deleted, committed, and pushed by their platform scheduler.
+Queued removals recheck root reachability; disabled platforms and shutdown preserve
+archives. Schedulers wait for startup graph loading and cycle cleanup to finish, so
+startup orphans and disconnected cycles are removed too.
 
 Each platform has an independent cooldown gating all its queued documents. Connection,
 timeout, request transport, and response body transport errors, HTTP 408/429, and HTTP

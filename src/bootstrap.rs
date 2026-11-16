@@ -49,7 +49,9 @@ pub async fn bootstrap(
             bootstrap_links.push(link);
         }
     }
+    link_store.cleanup_non_reachable_links()?;
     drop(bootstrap_links);
+    platforms.graph.ready.cancel();
     Ok(PadSync {
         _repo: repo,
         _link_store: link_store,
