@@ -84,10 +84,15 @@ Each platform has an independent cooldown gating all its queued documents. Conne
 timeout, request transport, and response body transport errors, HTTP 408/429, and HTTP
 5xx increase that cooldown exponentially: 10, 20, 40, 80, 160, then at most 300 seconds.
 A successful fetch or document error resets it to the normal five-second gap. Other
-HTTP errors (including 404), invalid pad payloads, and archive write failures do not
+HTTP errors (including 404) and invalid pad payloads do not
 increase platform backoff. Fetch logs include URL, platform, failure scope, delay, and
 cause. HTTP requests time out after 30 seconds. Cooldowns use monotonic time, remain
 in memory, and allow workload updates and cancellation while waiting.
 
 `serve` runs continuously until Ctrl+C, cancellation, or a supervised task failure;
 there is no automatic shutdown timer.
+
+Archive write and scheduling Git errors fail the supervised task and produce an
+unsuccessful process exit. An external supervisor must restart the service. Startup
+fetches and resets the archive to upstream, discarding local changes; rejected pushes
+are never force-pushed.

@@ -157,7 +157,6 @@ enum FetchOutcome {
     Unchanged,
     DocumentFailure,
     PlatformFailure,
-    ArchiveFailure,
 }
 
 #[derive(Debug, Default)]
@@ -219,8 +218,8 @@ impl Scheduler {
         }
     }
     pub async fn run(mut self) -> Result<()> {
-        while let Some(mut job) = self.next_job().await {
-            let Some(outcome) = self.fetch(&job).await else {
+        while let Some(mut job) = self.next_job().await? {
+            let Some(outcome) = self.fetch(&job).await? else {
                 break;
             };
             job.last_check = time::Instant::now();
@@ -254,40 +253,40 @@ impl Scheduler {
         }
         Ok(())
     }
-    async fn fetch(&mut self, job: &FetchJob) -> Option<FetchOutcome> {
+    async fn fetch(&mut self, job: &FetchJob) -> Result<Option<FetchOutcome>> {
         log::info!("Run job: {:?}", job);
         let snapshot = self
             .token
             .run_until_cancelled(self.backend.fetch(&job.url))
             .await;
-        let snapshot = snapshot?;
-        Some(match snapshot {
+        let Some(snapshot) = snapshot else {
+            return Ok(None);
+        };
+        Ok(Some(match snapshot {
             Ok((frontmatter, content)) => {
                 self.backoff.record(None);
                 let links = self.backend.parse_links(&job.url, &content);
                 let path = self.platform.archive_path(&job.url);
-                let written = self.repo.write_document(path, frontmatter, &content).await;
-                if written.is_ok() {
-                    if let Some(graph) = self.graph.store.get().and_then(Weak::upgrade) {
-                        let update = (|| -> Result<()> {
-                            let links = links?;
-                            graph.update_document_links(&job.url, &links)
-                        })();
-                        match update {
-                            Ok(()) => self.graph.changed.notify_waiters(),
-                            Err(error) => {
-                                log::warn!("Graph update failed for {}: {error:#}", job.url)
-                            }
+                let written = self
+                    .repo
+                    .write_document(path, frontmatter, &content)
+                    .await?;
+                if let Some(graph) = self.graph.store.get().and_then(Weak::upgrade) {
+                    let update = (|| -> Result<()> {
+                        let links = links?;
+                        graph.update_document_links(&job.url, &links)
+                    })();
+                    match update {
+                        Ok(()) => self.graph.changed.notify_waiters(),
+                        Err(error) => {
+                            log::warn!("Graph update failed for {}: {error:#}", job.url)
                         }
                     }
                 }
-                match written {
-                    Ok(true) => FetchOutcome::Changed,
-                    Ok(false) => FetchOutcome::Unchanged,
-                    Err(error) => {
-                        log::warn!("Archive write failed for {}: {error:#}", job.url);
-                        FetchOutcome::ArchiveFailure
-                    }
+                if written {
+                    FetchOutcome::Changed
+                } else {
+                    FetchOutcome::Unchanged
                 }
             }
             Err(error) => {
@@ -304,7 +303,7 @@ impl Scheduler {
                     FailureScope::Platform => FetchOutcome::PlatformFailure,
                 }
             }
-        })
+        }))
     }
     async fn process_workload(&mut self, workload: Workload) -> Result<()> {
         match workload {
@@ -313,8 +312,7 @@ impl Scheduler {
                     let Some(scheduled_time) =
                         time::Instant::now().checked_add(Duration::from_secs(1))
                     else {
-                        log::warn!("Unable to schedule {}: clock range exceeded", url);
-                        return Ok(());
+                        return Err(anyhow!("Unable to schedule {}: clock range exceeded", url));
                     };
                     let last_change = self
                         .repo
@@ -338,26 +336,19 @@ impl Scheduler {
         }
         Ok(())
     }
-    async fn next_job(&mut self) -> Option<FetchJob> {
+    async fn next_job(&mut self) -> Result<Option<FetchJob>> {
         loop {
             if let Some(graph) = self.graph.store.get().and_then(Weak::upgrade) {
-                match graph.depths() {
-                    Ok(depths) => {
-                        let jobs = std::mem::take(&mut self.heap);
-                        for mut job in jobs {
-                            if let Some(depth) = depths.get(&job.url) {
-                                job.interval =
-                                    document_interval(job.last_change, job.checked_at, *depth);
-                                if let Some(next) = job.last_check.checked_add(job.interval) {
-                                    job.scheduled_time = next;
-                                    self.heap.push(job);
-                                }
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        log::error!("Failed to read graph depths: {error:#}");
-                        return None;
+                let depths = graph.depths()?;
+                let jobs = std::mem::take(&mut self.heap);
+                for mut job in jobs {
+                    if let Some(depth) = depths.get(&job.url) {
+                        job.interval = document_interval(job.last_change, job.checked_at, *depth);
+                        job.scheduled_time =
+                            job.last_check.checked_add(job.interval).ok_or_else(|| {
+                                anyhow!("Unable to reschedule {}: clock range exceeded", job.url)
+                            })?;
+                        self.heap.push(job);
                     }
                 }
             }
@@ -371,15 +362,12 @@ impl Scheduler {
             };
             select! {
                 biased;
-                _ = self.token.cancelled() => return None,
+                _ = self.token.cancelled() => return Ok(None),
                 _ = self.graph.changed.notified() => {},
                 Some(workload) = self.work_receiver.recv() => {
-                    if let Err(error) = self.process_workload(workload).await {
-                        log::error!("Failed to schedule document: {error:#}");
-                        self.token.cancel();
-                    }
+                    self.process_workload(workload).await?;
                 },
-                job = next_job => return Some(job),
+                job = next_job => return Ok(Some(job)),
             }
         }
     }
@@ -684,7 +672,7 @@ archive_root = "default"
         let started = time::Instant::now();
         let job = scheduler
             .next_job()
-            .await
+            .await?
             .ok_or_else(|| anyhow!("missing job"))?;
         assert_eq!(job.url, remaining);
         assert_eq!(started.elapsed(), Duration::from_secs(20));
@@ -692,7 +680,35 @@ archive_root = "default"
 
         sender.send(Workload::Add(Url::parse("https://example.invalid/new")?))?;
         token.cancel();
-        assert!(scheduler.next_job().await.is_none());
+        assert!(scheduler.next_job().await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scheduling_git_error_fails_supervision() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        // An existing directory without Git metadata makes last_change fail.
+        let repo = Arc::new(ArchiveRepo {
+            repo: tokio::sync::RwLock::new(crate::git_repo::GitRepo::new(root.path())?),
+            registry: Arc::default(),
+        });
+        let supervisor = crate::supervisor::Supervisor::default();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let scheduler = Scheduler::new(
+            supervisor.handle().token().clone(),
+            receiver,
+            repo.registry.backend_for_kind("etherpad")?,
+            repo,
+            PlatformInfo {
+                name: "example".into(),
+                match_regex: "example".into(),
+                archive_root: "example".into(),
+            },
+        );
+        sender.send(Workload::Add(Url::parse("https://example.invalid/pad")?))?;
+        supervisor.handle().spawn(scheduler.run())?;
+        let error = supervisor.run().await.expect_err("scheduling must fail");
+        assert!(format!("{error:#}").contains("git log"));
         Ok(())
     }
 

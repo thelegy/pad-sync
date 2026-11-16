@@ -450,6 +450,82 @@ archive_root = "example"
     }
 
     #[tokio::test]
+    async fn rejected_push_fails_supervision_and_restart_resets_to_upstream() -> Result<()> {
+        let archive = TestArchiveRepo::new().await?;
+        archive
+            .write_document("pads/pad.md", sample_frontmatter()?, "Original\n")
+            .await?;
+        let other = tempdir()?;
+        git(
+            other.path(),
+            &[
+                "clone",
+                "--branch",
+                "main",
+                archive.remote().to_str().unwrap(),
+                ".",
+            ],
+        );
+        git(other.path(), &["config", "user.name", "pad-sync"]);
+        git(
+            other.path(),
+            &["config", "user.email", "pad-sync@example.invalid"],
+        );
+        fs::write(other.path().join("upstream.txt"), "upstream\n").await?;
+        git(other.path(), &["add", "upstream.txt"]);
+        git(
+            other.path(),
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "upstream change",
+            ],
+        );
+        git(other.path(), &["push", "origin", "main"]);
+        let upstream = git(archive.remote(), &["rev-parse", "main"]).stdout;
+
+        let repo = Arc::new(ArchiveRepo::new(archive.path()).await?);
+        // Move upstream again after startup, so the next archive push is rejected.
+        fs::write(other.path().join("upstream.txt"), "new upstream\n").await?;
+        git(other.path(), &["add", "upstream.txt"]);
+        git(
+            other.path(),
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "another upstream change",
+            ],
+        );
+        git(other.path(), &["push", "origin", "main"]);
+        let latest = git(archive.remote(), &["rev-parse", "main"]).stdout;
+        assert_ne!(upstream, latest);
+        let supervisor = Supervisor::default();
+        supervisor.handle().spawn(async move {
+            repo.write_document("pads/pad.md", sample_frontmatter()?, "Local change\n")
+                .await?;
+            Ok(())
+        })?;
+        let error = supervisor
+            .run()
+            .await
+            .expect_err("push rejection must fail supervision");
+        assert!(format!("{error:#}").contains("git push"));
+        assert_eq!(git(archive.remote(), &["rev-parse", "main"]).stdout, latest);
+        ArchiveRepo::new(archive.path()).await?;
+        assert_eq!(git(archive.path(), &["rev-parse", "HEAD"]).stdout, latest);
+        assert!(
+            fs::read_to_string(archive.path().join("pads/pad.md"))
+                .await?
+                .ends_with("Original\n")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn delete_document_commits_and_pushes_removals() -> Result<()> {
         let archive = TestArchiveRepo::new().await?;
 
