@@ -2,56 +2,89 @@
 
 `pad-sync` is a crawl-and-archive pipeline with three persistent concerns: discovering pad links, deciding what to refresh next, and writing snapshots into the archive git repository.
 
-## Components
+## Startup and supervision
 
-- `Bootstrap` loads config, initializes logging, opens the archive repo, and seeds runtime state from git.
-- `Coordinator` owns the main async loop and makes the direct function calls that connect graph updates, scheduling, and persistence.
-- `Platform adapters` hide backend-specific URL matching, fetch behavior, and markdown extraction.
-- `Graph store` keeps the in-memory document graph and metadata needed for scheduling and reachability.
-- `Scheduler` assigns refresh times from per-domain and per-backend policy.
-- `Fetch workers` run in parallel and return document snapshots plus discovered links.
-- `Git writer` is the only component that mutates the archive repo.
+`app::run` creates a `Supervisor` and calls `bootstrap` before running supervised
+tasks. Bootstrap opens the archive repository, fetches and hard-resets it to upstream,
+loads roots and platform configuration, and creates the platform schedulers and
+workload router. It seeds `LinkStore` from roots and archived Markdown links, then
+cleans up unreachable links, including disconnected cycles. A shared readiness signal
+keeps schedulers from processing work until graph loading and cleanup finish.
 
-## Communication
+The supervisor runs the router and schedulers as async tasks with a shared cancellation
+token. Ctrl+C or cancellation requests shutdown; a task error or panic also stops the
+service and propagates failure. Shutdown allows five seconds for tasks to finish before
+aborting them. Restarting the process is the external supervisor's responsibility.
 
-1. The coordinator asks the scheduler for the next work items and places them on a bounded async job queue.
-2. Workers pull jobs from that queue, call the relevant backend adapter, and push results onto a bounded result queue.
-3. The coordinator consumes results, updates the graph, derives follow-up work, and forwards file mutations to the git writer.
-4. The git writer processes those mutations serially, committing and pushing each markdown change, and keeps the archive repo as the source of truth.
-5. On restart, bootstrap reloads the archive repo and reconstructs runtime state from git.
+## Runtime pipeline
 
-This is not a general event bus. Most coordination is plain async function calls inside the coordinator, with queues only where work must fan out or be serialized.
+`LinkStore` owns the document graph: roots and outgoing links keep document nodes
+alive. Updating a document replaces its outgoing links while reusing existing nodes.
+Callbacks report changes to the monitored URL set: creating a node adds its URL;
+dropping a node removes it. Replacing an edge does not itself emit a callback, and a
+URL retained through another incoming link stays monitored. Reachability cleanup
+breaks disconnected cycles so their nodes can be dropped too.
 
-## Scheduling Policy
+1. Bootstrap wires the graph's monitoring callbacks to `Platforms`, which sends URL
+   additions and removals through an unbounded workload channel to its supervised
+   router. The router matches each URL against platform regexes and forwards it to
+   that platform's unbounded workload channel. URLs without exactly one match are
+   logged and skipped.
+2. Each enabled platform owns a scheduler with a deadline heap and platform cooldown.
+   Disabled platforms have no scheduler. It consumes
+   workload updates and graph-change notifications while waiting for the next eligible
+   document. Different platforms run concurrently; each scheduler fetches one document
+   at a time by directly calling its backend.
+3. On a successful fetch, the scheduler parses outgoing links and calls
+   `ArchiveRepo::write_document` directly. It then updates `LinkStore` directly,
+   including when the archived content was unchanged. Changes to monitored URLs
+   trigger workload callbacks; a successful graph update wakes schedulers to recompute
+   depth-based deadlines.
+   Graph-update failures are logged; retrieval failures preserve prior links and content.
+4. `ArchiveRepo` holds a shared `RwLock<GitRepo>`. Its write lock covers content
+   comparison, file mutation, commit, and push, serializing writes across platforms.
+   Unchanged documents cause no mutation. Removals are handled by the owning scheduler,
+   which rechecks reachability before calling the archive deletion method under the
+   same lock. Disabled platforms and shutdown preserve archives.
 
-- Scheduling is policy-driven rather than fixed to a single cadence.
-- The scheduler combines backend-level and domain-level configuration when deciding how aggressively to poll a document.
-- Backends can expose their own limits or hints, and domain overrides can tighten or relax them.
-- The coordinator only asks for the next candidate; the policy layer decides whether it is eligible now or must be delayed.
+Fetching, graph updates, and archive writes are direct calls within each scheduler;
+there is no coordinator, fetch worker pool, result queue, or dedicated Git writer task.
+Workload channels are unbounded and do not provide queue-capacity backpressure.
 
-## Persistence Model
+## Persistence model
 
-- The archive repository stores the durable state; there is no separate database.
-- Pad content is stored as markdown files, with platform-specific layout handled by the archive repository conventions.
-- Runtime scheduling state is ephemeral and rebuilt in memory from the archive repo contents on startup.
+- The archive repository holds durable Markdown content and configuration; there is
+  no separate database.
+- Frontmatter records the source URL and optional title. Platform archive paths are
+  derived from the URL by `PlatformInfo::archive_path`.
+- Graph state is reconstructed from roots and archived links on startup. Scheduling
+  deadlines and platform cooldowns live only in memory; content-change timestamps
+  are read from Git history.
+- Each actual Markdown mutation is committed and pushed before its archive operation
+  returns. Git failures propagate to the supervisor; pushes are never forced.
 
-## Suggested Rust Layout
+## Module layout
 
-- `src/main.rs` entry point and CLI wiring.
-- `src/app.rs` top-level bootstrap and coordinator assembly.
-- `src/config.rs` config loading and typed scheduling/backend policy.
-- `src/graph.rs` graph model and reachability updates.
-- `src/scheduler.rs` next-work selection and backoff policy.
-- `src/git_store.rs` archive repo reads and writes.
-- `src/backends/mod.rs` backend traits such as `PadBackend` and backend registry.
-- `src/backends/*` concrete implementations like CodyMD or Etherpad.
+- `src/main.rs`: async executable entry point.
+- `src/lib.rs`: module exports.
+- `src/app.rs`: CLI, logging, shell completions, and service assembly.
+- `src/bootstrap.rs`: archive/config loading and initial graph construction.
+- `src/supervisor.rs`: task spawning, cancellation, shutdown, and failure propagation.
+- `src/platform.rs`: platform configuration and URL matching, workload routing,
+  per-platform schedulers, archive path mapping, and scheduling/backoff policy.
+- `src/link_store.rs`: in-memory links, reachability, shortest root depths, and
+  monitoring callbacks.
+- `src/archive_repo.rs`: archive configuration, frontmatter, document reads/writes,
+  and the shared repository lock.
+- `src/git_repo.rs`: filesystem and Git operations, including upstream reset and
+  change-history lookup.
+- `src/backends/mod.rs`: `PadBackend`, backend dispatch/registry, and fetch-failure
+  classification.
+- `src/backends/etherpad.rs`: the currently implemented Etherpad backend.
 
-## Extension Points
-
-- New pad backends are added by implementing the backend trait and registering the adapter.
-- Archive fallback for non-pad links can be inserted behind the same retrieval interface later.
-- A read-only web UI can consume the graph and scheduler state without changing the crawl/write pipeline.
-- Manual rescheduling can be modeled as an external event into the scheduler.
+Adding a backend requires implementing `PadBackend` and extending `AnyPadBackend`
+dispatch and `BackendRegistry` registration. Archive fallback, a web UI, and manual
+rescheduling are future possibilities, not current pipeline components.
 
 ## Current fetch handling
 
