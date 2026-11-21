@@ -9,9 +9,9 @@ use tokio::sync::RwLock;
 use url::Url;
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RootConfig {
     pub url: Url,
-    pub platform: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -387,13 +387,13 @@ archive_root = "disabled"
             r#"
 [[roots]]
 url = "https://example.invalid/root"
-platform = "example"
 "#,
         )
         .await?;
 
         let roots = archive.load_roots().await?;
         assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].url.as_str(), "https://example.invalid/root");
         Ok(())
     }
 

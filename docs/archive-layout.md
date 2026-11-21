@@ -72,15 +72,15 @@ Example:
 ```toml
 [[roots]]
 url = "https://example.invalid/p/example-pad"
-platform = "example-platform"
 ```
 
-Fields:
+Each entry contains only `url`, the starting point for the crawl. The platform is
+selected by matching the URL against `platforms.toml`.
 
-- `url`: starting point for the crawl
-- `platform`: platform identifier from `platforms.toml`
-- `enabled`: optional boolean for temporarily disabling a root
-- `label`: optional human-readable name
+To disable a root, comment out its entire entry, including `[[roots]]`. Use
+`roots = []` when there are no active entries. Configuration is loaded at startup;
+restart after editing. A removed root can still be crawled if another root links
+to it.
 
 ## Platform Directories
 
