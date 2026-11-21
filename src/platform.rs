@@ -73,6 +73,8 @@ fn sanitize_segment(segment: &str) -> String {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PlatformConfig {
+    #[serde(default)]
+    pub scheduling: SchedulingPolicy,
     pub kind: String,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
@@ -97,14 +99,16 @@ pub struct FetchJob {
     last_change: SystemTime,
     last_check: time::Instant,
     checked_at: SystemTime,
+    initial_fetch: bool,
 }
 impl FetchJob {
     pub fn time_until_scheduled(&self) -> Duration {
         self.scheduled_time
             .saturating_duration_since(time::Instant::now())
     }
-    fn reschedule(&mut self, depth: u32) -> Result<()> {
-        self.interval = document_interval(self.last_change, self.checked_at, depth);
+    fn reschedule(&mut self, depth: u32, policy: &SchedulingPolicy) -> Result<()> {
+        self.initial_fetch = false;
+        self.interval = policy.document_interval(self.last_change, self.checked_at, depth);
         self.scheduled_time = self
             .last_check
             .checked_add(self.interval)
@@ -133,15 +137,88 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_PLATFORM_BACKOFF: Duration = Duration::from_secs(300);
 const MAX_DOCUMENT_BACKOFF: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-// Initial policy: one quarter of content age, scaled by root distance.
-// Depth also scales the bounds so roots stay more frequent even at the cap.
-fn document_interval(last_change: SystemTime, now: SystemTime, depth: u32) -> Duration {
-    let factor = depth.saturating_add(1).min(32);
-    let age = now.duration_since(last_change).unwrap_or_default();
-    age.div_f64(4.0)
-        .saturating_mul(factor)
-        .max(POLL_INTERVAL.saturating_mul(factor))
-        .min(MAX_DOCUMENT_BACKOFF.div_f64(32.0).saturating_mul(factor))
+/// Per-platform polling targets; all durations in configuration are seconds.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SchedulingPolicy {
+    pub root_interval_secs: u32,
+    pub depth_one_active_interval_secs: u32,
+    pub depth_one_active_window_secs: u32,
+    pub min_interval_secs: u32,
+    pub max_interval_secs: u32,
+    pub age_divisor: u32,
+    pub depth_cap: u32,
+    pub platform_gap_secs: u32,
+    pub max_platform_backoff_secs: u32,
+}
+
+impl Default for SchedulingPolicy {
+    fn default() -> Self {
+        Self {
+            root_interval_secs: 60,
+            depth_one_active_interval_secs: 120,
+            depth_one_active_window_secs: 7 * 24 * 60 * 60,
+            min_interval_secs: 300,
+            max_interval_secs: MAX_DOCUMENT_BACKOFF.as_secs() as u32,
+            age_divisor: 24,
+            depth_cap: 32,
+            platform_gap_secs: POLL_INTERVAL.as_secs() as u32,
+            max_platform_backoff_secs: MAX_PLATFORM_BACKOFF.as_secs() as u32,
+        }
+    }
+}
+
+impl SchedulingPolicy {
+    fn validate(&self) -> Result<()> {
+        if [
+            self.root_interval_secs,
+            self.depth_one_active_interval_secs,
+            self.depth_one_active_window_secs,
+            self.min_interval_secs,
+            self.max_interval_secs,
+            self.age_divisor,
+            self.depth_cap,
+            self.platform_gap_secs,
+            self.max_platform_backoff_secs,
+        ]
+        .contains(&0)
+        {
+            return Err(anyhow!("scheduling values must be positive"));
+        }
+        if self.max_interval_secs < self.min_interval_secs
+            || self.max_interval_secs < self.depth_one_active_interval_secs
+            || self.max_interval_secs < self.root_interval_secs
+            || self.max_platform_backoff_secs < self.platform_gap_secs
+        {
+            return Err(anyhow!(
+                "scheduling maximums must be at least their minimums and fixed intervals"
+            ));
+        }
+        Ok(())
+    }
+
+    fn document_interval(&self, last_change: SystemTime, now: SystemTime, depth: u32) -> Duration {
+        let seconds = |value: u32| Duration::from_secs(u64::from(value));
+        if depth == 0 {
+            return seconds(self.root_interval_secs);
+        }
+        let age = now.duration_since(last_change).unwrap_or_default();
+        if depth == 1 && age <= seconds(self.depth_one_active_window_secs) {
+            return seconds(self.depth_one_active_interval_secs);
+        }
+        // Depth one is the baseline for older pads. Deeper pads slow down
+        // further, but every changed pad starts again at its minimum interval.
+        let factor = depth.min(self.depth_cap);
+        let floor = if depth == 1 {
+            seconds(self.depth_one_active_interval_secs)
+        } else {
+            seconds(self.min_interval_secs)
+        };
+        (age / self.age_divisor)
+            .saturating_mul(factor)
+            .max(floor)
+            .min(seconds(self.max_interval_secs))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -162,6 +239,7 @@ enum FetchOutcome {
 
 #[derive(Debug, Default)]
 struct PlatformBackoff {
+    policy: SchedulingPolicy,
     delay: Duration,
     last_attempt: Option<time::Instant>,
 }
@@ -171,9 +249,11 @@ impl PlatformBackoff {
             Some(FailureScope::Platform) => self
                 .delay
                 .saturating_mul(2)
-                .max(POLL_INTERVAL * 2)
-                .min(MAX_PLATFORM_BACKOFF),
-            _ => POLL_INTERVAL,
+                .max(Duration::from_secs(u64::from(self.policy.platform_gap_secs)) * 2)
+                .min(Duration::from_secs(u64::from(
+                    self.policy.max_platform_backoff_secs,
+                ))),
+            _ => Duration::from_secs(u64::from(self.policy.platform_gap_secs)),
         };
         self.last_attempt = Some(time::Instant::now());
     }
@@ -249,7 +329,7 @@ impl Scheduler {
                 .transpose()?
                 .and_then(|depths| depths.get(&job.url).copied())
                 .unwrap_or_default();
-            job.reschedule(depth)?;
+            job.reschedule(depth, &self.backoff.policy)?;
             log::debug!(
                 "Rescheduled {} after {:?} ({outcome:?})",
                 job.url,
@@ -335,6 +415,7 @@ impl Scheduler {
                         last_change,
                         last_check: time::Instant::now(),
                         checked_at: SystemTime::now(),
+                        initial_fetch: true,
                     });
                 }
             }
@@ -365,7 +446,15 @@ impl Scheduler {
                 let jobs = std::mem::take(&mut self.heap);
                 for mut job in jobs {
                     if let Some(depth) = depths.get(&job.url) {
-                        job.interval = document_interval(job.last_change, job.checked_at, *depth);
+                        if job.initial_fetch {
+                            self.heap.push(job);
+                            continue;
+                        }
+                        job.interval = self.backoff.policy.document_interval(
+                            job.last_change,
+                            job.checked_at,
+                            *depth,
+                        );
                         job.scheduled_time =
                             job.last_check.checked_add(job.interval).ok_or_else(|| {
                                 anyhow!("Unable to reschedule {}: clock range exceeded", job.url)
@@ -410,6 +499,7 @@ impl Platform {
         config: PlatformConfig,
         graph: SharedGraph,
     ) -> Result<Self> {
+        config.scheduling.validate()?;
         let backend = registry.backend_for_kind(&config.kind)?;
         let info = config.info;
         let work_sender = if config.enabled {
@@ -421,6 +511,7 @@ impl Platform {
                 repo.clone(),
                 info.clone(),
             );
+            scheduler.backoff.policy = config.scheduling;
             scheduler.graph = graph;
             supervisor.spawn(scheduler.run())?;
             Some(sender)
@@ -647,6 +738,8 @@ kind = "etherpad"
 enabled = false
 match = '^https://example\.invalid/p/[^/]+$'
 archive_root = "disabled"
+[platforms.scheduling]
+root_interval_secs = 30
 [[platforms]]
 name = "default"
 kind = "etherpad"
@@ -657,6 +750,7 @@ archive_root = "default"
         let mut configs = config.platforms.into_iter();
         let disabled = configs.next().ok_or_else(|| anyhow!("missing config"))?;
         assert!(!disabled.enabled);
+        assert_eq!(disabled.scheduling.root_interval_secs, 30);
         assert!(
             configs
                 .next()
@@ -682,27 +776,103 @@ archive_root = "default"
     }
 
     #[test]
-    fn document_policy_uses_age_and_depth_without_attempt_history() -> Result<()> {
+    fn document_policy_keeps_roots_and_recently_changed_depth_one_pads_fresh() -> Result<()> {
+        let policy = SchedulingPolicy::default();
+        policy.validate()?;
         let changed = std::time::UNIX_EPOCH;
-        let now = changed
-            .checked_add(Duration::from_secs(3600))
-            .ok_or_else(|| anyhow!("clock range"))?;
-        assert_eq!(document_interval(changed, now, 0), Duration::from_secs(900));
+        let interval = |age, depth| {
+            policy
+                .document_interval(changed, changed + Duration::from_secs(age), depth)
+                .as_secs()
+        };
+        let day = 24 * 3600;
+        assert_eq!(interval(365 * day, 0), 60);
+        assert_eq!(interval(0, 1), 120);
+        assert_eq!(interval(7 * day, 1), 120);
+        assert!(interval(7 * day + 1, 1) > 120);
+        assert_eq!(interval(0, 2), 300);
+        assert_eq!(interval(day, 2), 7200);
+        assert!(interval(day, 3) > interval(day, 2));
+        assert_eq!(interval(365 * day, u32::MAX), 7 * day);
         assert_eq!(
-            document_interval(changed, now, 2),
-            Duration::from_secs(2700)
+            policy
+                .document_interval(changed + Duration::from_secs(day), changed, 1)
+                .as_secs(),
+            120
         );
-        assert_eq!(document_interval(now, now, 0), POLL_INTERVAL);
-        assert_eq!(document_interval(now, now, 2), POLL_INTERVAL * 3);
-        assert_eq!(document_interval(now, changed, 0), POLL_INTERVAL);
-        let old = changed
-            .checked_add(Duration::from_secs(365 * 24 * 3600))
-            .ok_or_else(|| anyhow!("clock range"))?;
-        assert!(document_interval(changed, old, 0) < document_interval(changed, old, 2));
-        assert_eq!(
-            document_interval(changed, old, u32::MAX),
-            MAX_DOCUMENT_BACKOFF
+        // A newly observed change restores frequent checks, regardless of depth.
+        assert_eq!(interval(0, u32::MAX), 300);
+        Ok(())
+    }
+
+    #[test]
+    fn scheduling_configuration_defaults_overrides_and_validation() -> Result<()> {
+        let policy: SchedulingPolicy = toml::from_str("root_interval_secs = 30")?;
+        policy.validate()?;
+        assert_eq!(policy.root_interval_secs, 30);
+        assert_eq!(policy.depth_one_active_window_secs, 604800);
+        for invalid in [
+            "age_divisor = 0",
+            "depth_cap = 0",
+            "platform_gap_secs = 0",
+            "max_interval_secs = 1",
+            "max_platform_backoff_secs = 1",
+        ] {
+            let policy: SchedulingPolicy = toml::from_str(invalid)?;
+            assert!(policy.validate().is_err(), "{invalid}");
+        }
+        assert!(toml::from_str::<SchedulingPolicy>("root_interva_secs = 30").is_err());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_fetch_is_prompt_and_new_root_links_shorten_deadlines() -> Result<()> {
+        let root_dir = tempfile::tempdir()?;
+        let repo = Arc::new(ArchiveRepo {
+            repo: tokio::sync::RwLock::new(crate::git_repo::GitRepo::new(root_dir.path())?),
+            registry: Arc::default(),
+        });
+        let (_, receiver) = mpsc::unbounded_channel();
+        let mut scheduler = Scheduler::new(
+            CancellationToken::new(),
+            receiver,
+            repo.registry.backend_for_kind("etherpad")?,
+            repo,
+            PlatformInfo {
+                name: "example".into(),
+                match_regex: "example".into(),
+                archive_root: "example".into(),
+            },
         );
+        let root = Url::parse("https://example.invalid/root")?;
+        let depth_one_pad = Url::parse("https://example.invalid/depth-one")?;
+        let pad = Url::parse("https://example.invalid/pad")?;
+        let graph = LinkStore::new(std::slice::from_ref(&root), |_| {}, |_| {});
+        graph.update_document_links(&root, std::slice::from_ref(&depth_one_pad))?;
+        graph.update_document_links(&depth_one_pad, std::slice::from_ref(&pad))?;
+        scheduler.graph.store.set(Arc::downgrade(&graph)).unwrap();
+        let started = time::Instant::now();
+        scheduler.heap.push(FetchJob {
+            url: pad.clone(),
+            scheduled_time: started + Duration::from_secs(1),
+            interval: POLL_INTERVAL,
+            last_change: SystemTime::now() - Duration::from_secs(86400),
+            last_check: started,
+            checked_at: SystemTime::now(),
+            initial_fetch: true,
+        });
+        let mut job = scheduler.next_job().await?.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+        job.last_check = time::Instant::now();
+        job.reschedule(2, &scheduler.backoff.policy)?;
+        assert!(job.interval > Duration::from_secs(120));
+        scheduler.heap.push(job);
+        // A new direct root link promotes this pad into the recently changed depth-one tier.
+        graph.update_document_links(&root, &[depth_one_pad, pad.clone()])?;
+        let checked = time::Instant::now();
+        let job = scheduler.next_job().await?.unwrap();
+        assert_eq!(job.url, pad);
+        assert_eq!(checked.elapsed(), Duration::from_secs(120));
         Ok(())
     }
 
@@ -722,6 +892,13 @@ archive_root = "default"
         assert_eq!(backoff.remaining(), Duration::from_secs(10));
         backoff.record(None);
         assert_eq!(backoff.remaining(), POLL_INTERVAL);
+
+        backoff.policy.platform_gap_secs = 9;
+        backoff.policy.max_platform_backoff_secs = 12;
+        backoff.record(Some(FailureScope::Platform));
+        assert_eq!(backoff.remaining(), Duration::from_secs(12));
+        backoff.record(None);
+        assert_eq!(backoff.remaining(), Duration::from_secs(9));
     }
 
     #[tokio::test(start_paused = true)]
@@ -754,6 +931,7 @@ archive_root = "default"
                 last_change: SystemTime::now(),
                 last_check: time::Instant::now(),
                 checked_at: SystemTime::now(),
+                initial_fetch: false,
             });
         }
         scheduler.backoff.record(Some(FailureScope::Platform));

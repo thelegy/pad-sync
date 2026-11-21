@@ -36,6 +36,33 @@ Fields:
 - `match`: URL regex used to detect documents belonging to this platform
 - `archive_root`: top-level directory name used in the archive repo
 
+Optional scheduling overrides follow their platform entry (all durations are
+positive integer seconds):
+
+```toml
+[platforms.scheduling]
+root_interval_secs = 60
+depth_one_active_interval_secs = 120
+depth_one_active_window_secs = 604800
+min_interval_secs = 300
+max_interval_secs = 604800
+age_divisor = 24
+depth_cap = 32
+platform_gap_secs = 5
+max_platform_backoff_secs = 300
+```
+
+Every field is optional; the example shows defaults. Roots always use the root
+interval. Depth-one pads use the depth-one active interval for one week after their
+last observed content change, then slow down with age. Deeper pads slow down with
+both age and depth. See [scheduling behavior](architecture.md#current-fetch-handling)
+for the formula. The platform gap limits total requests across all its documents;
+failure cooldowns can delay them further.
+
+Zero values and unknown scheduling fields are rejected. The maximum document
+interval must be at least the minimum, root, and depth-one active intervals; the
+maximum platform cooldown must be at least the platform gap.
+
 ### `roots.toml`
 
 Defines crawl entry points.

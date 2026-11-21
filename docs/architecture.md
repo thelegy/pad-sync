@@ -102,11 +102,21 @@ file's latest commit. Successful writes refresh them from Git. Unchanged content
 retrieval errors leave the change timestamp intact, so checks become less frequent
 as content ages.
 
-The initial policy uses one quarter of content age multiplied by `min(depth + 1, 32)`.
-The same multiplier scales a five-second minimum and a seven-day / 32 maximum, keeping
-roots more frequent even at the cap. The deepest documents can reach seven days.
-This formula is provisional. URLs without Git history use platform startup time as
-the age baseline; their history cannot be recovered after restart.
+Polling targets are configured per platform in an optional `[platforms.scheduling]`
+table. Roots have depth zero; depth one means a direct link from a root, using
+the shortest link distance when several paths exist. With defaults, roots are
+checked every minute regardless of age. Depth-one pads are checked every two minutes while their last observed change is at
+most seven days old. Older depth-one pads use content age divided by 24. Deeper pads
+use age divided by 24 multiplied by `min(depth, 32)`, with a five-minute minimum.
+All age-based intervals are capped at seven days. A changed pad's age resets,
+returning it to frequent checks; unchanged content and failed retrievals keep aging.
+
+These are scheduling targets, not freshness guarantees: queued work and platform
+cooldowns can delay checks. New URLs receive a first check after one second,
+subject to the same cooldown, even when Git history is old. Graph changes recompute
+intervals using the shortest root depth, without postponing that first check.
+URLs without Git history use platform startup time as their age baseline; their
+history cannot be recovered after restart.
 
 The scheduler waits until both the document deadline and platform cooldown permit a
 fetch. Deadlines use monotonic time; age uses wall time for comparison with Git.
@@ -124,7 +134,9 @@ startup orphans and disconnected cycles are removed too.
 Each platform has an independent cooldown gating all its queued documents. Connection,
 timeout, request transport, and response body transport errors, HTTP 408/429, and HTTP
 5xx increase that cooldown exponentially: 10, 20, 40, 80, 160, then at most 300 seconds.
-A successful fetch or document error resets it to the normal five-second gap. Other
+A successful fetch or document error resets it to the normal five-second gap.
+Both the normal gap and maximum cooldown are configurable per platform; the first
+platform failure waits twice the normal gap, capped by the maximum. Other
 HTTP errors (including 404) and invalid pad payloads do not
 increase platform backoff. Fetch logs include URL, platform, failure scope, delay, and
 cause. HTTP requests time out after 30 seconds. Cooldowns use monotonic time, remain
@@ -137,3 +149,14 @@ Archive write and scheduling Git errors fail the supervised task and produce an
 unsuccessful process exit. An external supervisor must restart the service. Startup
 fetches and resets the archive to upstream, discarding local changes; rejected pushes
 are never force-pushed.
+
+## Scheduling configuration
+
+See [archive layout](archive-layout.md#platformstoml) for supported fields and
+defaults. Configuration is validated at startup, including disabled platforms.
+Existing configurations use the defaults automatically. Scheduling state remains
+in memory; roots and backends do not own policy.
+
+Backend hints remain future work. A concrete backend could eventually use
+`Retry-After` to extend the platform cooldown, but header-based scheduling hints
+are not implemented.
