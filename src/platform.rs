@@ -18,57 +18,47 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct PlatformInfo {
+pub struct PlatformSettings {
     pub name: String,
     #[serde(rename = "match")]
     pub match_regex: String,
     pub archive_root: String,
+    #[serde(default)]
+    pub canonical_replacement: Option<String>,
+    #[serde(default)]
+    pub naming: Option<crate::url_mapping::Rewrite>,
 }
 
-impl PlatformInfo {
-    pub fn archive_path(&self, url: &Url) -> PathBuf {
-        let mut path = PathBuf::from(&self.archive_root);
-        let mut segments: Vec<String> = url
-            .path_segments()
-            .map(|segments| {
-                segments
-                    .filter(|segment| !segment.is_empty())
-                    .map(sanitize_segment)
-                    .collect()
-            })
-            .unwrap_or_default();
+#[derive(Debug, Clone)]
+pub struct PlatformInfo {
+    pub name: String,
+    archive_root: String,
+    mapping: crate::url_mapping::Mapping,
+}
 
-        if segments.is_empty() {
-            segments.push("index".to_string());
-        }
-
-        for segment in segments.iter().take(segments.len().saturating_sub(1)) {
-            path.push(segment);
-        }
-
-        let mut filename = segments
-            .last()
-            .cloned()
-            .unwrap_or_else(|| "index".to_string());
-        if let Some(query) = url.query() {
-            filename.push_str("__q_");
-            filename.push_str(&sanitize_segment(query));
-        }
-        filename.push_str(".md");
-        path.push(filename);
-        path
+impl PlatformSettings {
+    fn compile(self, backend: &AnyPadBackend) -> Result<PlatformInfo> {
+        let mapping = crate::url_mapping::Mapping::new(
+            &self.match_regex,
+            self.canonical_replacement.as_deref(),
+            self.naming.as_ref(),
+            backend.mapping_defaults(),
+        )?;
+        Ok(PlatformInfo {
+            name: self.name,
+            archive_root: self.archive_root,
+            mapping,
+        })
     }
 }
 
-fn sanitize_segment(segment: &str) -> String {
-    segment
-        .chars()
-        .map(|ch| match ch {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
-            ch if ch.is_control() => '_',
-            other => other,
-        })
-        .collect()
+impl PlatformInfo {
+    pub fn canonicalize(&self, url: &Url) -> Result<Url> {
+        self.mapping.canonicalize(url)
+    }
+    pub fn archive_path(&self, canonical: &Url) -> Result<PathBuf> {
+        self.mapping.archive_path(&self.archive_root, canonical)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -79,7 +69,7 @@ pub struct PlatformConfig {
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     #[serde(flatten)]
-    pub info: PlatformInfo,
+    pub info: PlatformSettings,
 }
 
 fn default_enabled() -> bool {
@@ -316,7 +306,7 @@ impl Scheduler {
                     .repo
                     .read()
                     .await
-                    .last_change(self.platform.archive_path(&job.url))
+                    .last_change(self.platform.archive_path(&job.url)?)
                     .await?
                     .unwrap_or_else(SystemTime::now);
             }
@@ -352,11 +342,15 @@ impl Scheduler {
             Ok((frontmatter, content)) => {
                 self.backoff.record(None);
                 let links = self.backend.parse_links(&job.url, &content);
-                let path = self.platform.archive_path(&job.url);
-                let written = self
-                    .repo
-                    .write_document(path, frontmatter, &content)
-                    .await?;
+                let path = self.platform.archive_path(&job.url)?;
+                let written = match self.repo.write_document(path, frontmatter, &content).await {
+                    Ok(written) => written,
+                    Err(error) if error.is::<crate::archive_repo::ArchivePathCollision>() => {
+                        log::error!("Archive write skipped for {}: {error:#}", job.url);
+                        return Ok(Some(FetchOutcome::DocumentFailure));
+                    }
+                    Err(error) => return Err(error),
+                };
                 if let Some(graph) = self.graph.store.get().and_then(Weak::upgrade) {
                     let update = (|| -> Result<()> {
                         let links = links?;
@@ -392,6 +386,16 @@ impl Scheduler {
         }))
     }
     async fn process_workload(&mut self, workload: Workload) -> Result<()> {
+        let path = match self.platform.archive_path(workload.url()) {
+            Ok(path) => path,
+            Err(error) => {
+                log::warn!(
+                    "Skipping {}: cannot map archive path: {error:#}",
+                    workload.url()
+                );
+                return Ok(());
+            }
+        };
         match workload {
             Workload::Add(url) => {
                 if self.heap.iter().all(|x| x.url != url) {
@@ -405,7 +409,7 @@ impl Scheduler {
                         .repo
                         .read()
                         .await
-                        .last_change(self.platform.archive_path(&url))
+                        .last_change(path)
                         .await?
                         .unwrap_or(self.started_at);
                     self.heap.push(FetchJob {
@@ -429,9 +433,7 @@ impl Scheduler {
                     && !graph.depths()?.contains_key(&url)
                 {
                     self.heap.retain(|x| x.url != url);
-                    self.repo
-                        .delete_document(self.platform.archive_path(&url))
-                        .await?;
+                    self.repo.delete_document(&path, &url).await?;
                 } else if self.graph.store.get().is_none() {
                     self.heap.retain(|x| x.url != url);
                 }
@@ -501,7 +503,7 @@ impl Platform {
     ) -> Result<Self> {
         config.scheduling.validate()?;
         let backend = registry.backend_for_kind(&config.kind)?;
-        let info = config.info;
+        let info = config.info.compile(&backend)?;
         let work_sender = if config.enabled {
             let (sender, receiver) = mpsc::unbounded_channel();
             let mut scheduler = Scheduler::new(
@@ -575,12 +577,15 @@ impl Platforms {
     ) -> Result<Arc<Self>> {
         let registry = &repo.registry;
         let graph: SharedGraph = Arc::default();
+        let regexes = RegexSet::new(
+            platform_configs
+                .iter()
+                .map(|config| &config.info.match_regex),
+        )?;
         let platforms: Arc<[_]> = platform_configs
             .into_iter()
             .map(|config| Platform::new(supervisor, repo, registry, config, graph.clone()))
             .collect::<Result<_>>()?;
-        let regexes = platforms.iter().map(|x| &x.info.match_regex);
-        let regexes = RegexSet::new(regexes)?;
         let (work_sender, mut work_receiver) = mpsc::unbounded_channel();
         let cancellation_token = supervisor.token().clone();
         let platforms = Arc::new(Self {
@@ -642,6 +647,20 @@ impl Platforms {
             }
         })
     }
+    pub fn canonicalize(&self, url: &Url) -> Result<Url> {
+        match self.platform_for_url(url)? {
+            Some(platform) => {
+                let canonical = platform.info.canonicalize(url)?;
+                let owner = self.platform_for_url(&canonical)?;
+                anyhow::ensure!(
+                    owner.is_some_and(|other| std::ptr::eq(other, platform)),
+                    "canonical URL changed platform: {canonical}"
+                );
+                Ok(canonical)
+            }
+            None => Ok(url.clone()),
+        }
+    }
     pub fn add_monitored_url(&self, url: &Url) {
         if let Err(e) = self.work_sender.send(Workload::Add(url.clone())) {
             log::warn!("Failed to add monitored_url: {}", e);
@@ -660,6 +679,24 @@ impl Platforms {
 mod tests {
     use super::*;
 
+    fn test_platform(settings: PlatformSettings) -> Result<PlatformInfo> {
+        settings.compile(
+            BackendRegistry::default()
+                .backend_for_kind("etherpad")?
+                .as_ref(),
+        )
+    }
+
+    fn example_platform() -> Result<PlatformInfo> {
+        test_platform(PlatformSettings {
+            name: "example".into(),
+            match_regex: r"^https://example\.invalid/.*$".into(),
+            archive_root: "example".into(),
+            canonical_replacement: Some("$0".into()),
+            naming: None,
+        })
+    }
+
     #[tokio::test]
     async fn removals_recheck_reachability_and_preserve_shutdown_archives() -> Result<()> {
         let archive = crate::archive_repo::tests::TestArchiveRepo::new().await?;
@@ -673,14 +710,10 @@ mod tests {
             receiver,
             repo.registry.backend_for_kind("etherpad")?,
             repo.clone(),
-            PlatformInfo {
-                name: "example".into(),
-                match_regex: "example".into(),
-                archive_root: "example".into(),
-            },
+            example_platform()?,
         );
         scheduler.graph.store.set(Arc::downgrade(&graph)).unwrap();
-        let path = scheduler.platform.archive_path(&child);
+        let path = scheduler.platform.archive_path(&child)?;
         repo.write_document(
             &path,
             crate::archive_repo::Frontmatter {
@@ -690,6 +723,14 @@ mod tests {
             "body",
         )
         .await?;
+        // A query prevents the default naming rule from matching. The next job still runs.
+        let invalid = Url::parse("https://example.invalid/child?edit")?;
+        scheduler.process_workload(Workload::Add(invalid)).await?;
+        assert!(scheduler.heap.is_empty());
+        scheduler
+            .process_workload(Workload::Add(child.clone()))
+            .await?;
+        assert_eq!(scheduler.heap.len(), 1);
         graph.update_document_links(&root, std::slice::from_ref(&child))?;
         scheduler
             .process_workload(Workload::Remove(child.clone()))
@@ -735,6 +776,7 @@ mod tests {
 [[platforms]]
 name = "disabled"
 kind = "etherpad"
+canonical_replacement = "$0"
 enabled = false
 match = '^https://example\.invalid/p/[^/]+$'
 archive_root = "disabled"
@@ -743,6 +785,7 @@ root_interval_secs = 30
 [[platforms]]
 name = "default"
 kind = "etherpad"
+canonical_replacement = "$0"
 match = '^https://other\.invalid/p/[^/]+$'
 archive_root = "default"
 "#,
@@ -838,11 +881,7 @@ archive_root = "default"
             receiver,
             repo.registry.backend_for_kind("etherpad")?,
             repo,
-            PlatformInfo {
-                name: "example".into(),
-                match_regex: "example".into(),
-                archive_root: "example".into(),
-            },
+            example_platform()?,
         );
         let root = Url::parse("https://example.invalid/root")?;
         let depth_one_pad = Url::parse("https://example.invalid/depth-one")?;
@@ -915,11 +954,7 @@ archive_root = "default"
             receiver,
             repo.registry.backend_for_kind("etherpad")?,
             repo,
-            PlatformInfo {
-                name: "example".into(),
-                match_regex: "example".into(),
-                archive_root: "example".into(),
-            },
+            example_platform()?,
         );
         let removed = Url::parse("https://example.invalid/removed")?;
         let remaining = Url::parse("https://example.invalid/remaining")?;
@@ -967,37 +1002,13 @@ archive_root = "default"
             receiver,
             repo.registry.backend_for_kind("etherpad")?,
             repo,
-            PlatformInfo {
-                name: "example".into(),
-                match_regex: "example".into(),
-                archive_root: "example".into(),
-            },
+            example_platform()?,
         );
         sender.send(Workload::Add(Url::parse("https://example.invalid/pad")?))?;
         scheduler.graph.ready.cancel();
         supervisor.handle().spawn(scheduler.run())?;
         let error = supervisor.run().await.expect_err("scheduling must fail");
         assert!(format!("{error:#}").contains("git log"));
-        Ok(())
-    }
-
-    #[test]
-    fn archive_paths_preserve_layout() -> Result<()> {
-        let platform = PlatformInfo {
-            name: "example".into(),
-            match_regex: "^https://example.invalid/".into(),
-            archive_root: "example".into(),
-        };
-        for (url, expected) in [
-            ("https://example.invalid/a/b?c=d", "example/a/b__q_c=d.md"),
-            ("https://example.invalid/", "example/index.md"),
-            ("https://example.invalid/a:b", "example/a_b.md"),
-        ] {
-            assert_eq!(
-                platform.archive_path(&Url::parse(url)?),
-                PathBuf::from(expected)
-            );
-        }
         Ok(())
     }
 }

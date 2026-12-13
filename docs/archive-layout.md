@@ -22,7 +22,7 @@ Example:
 [[platforms]]
 name = "example-platform"
 kind = "etherpad"
-match = '^https?://example\.invalid/([^/]+)$'
+match = '^(?P<origin>https?://example\.invalid)/(?P<pad>p/[^/?#]+)(?:/export/etherpad)?(?:[?#].*)?$'
 archive_root = "example-platform"
 ```
 
@@ -33,8 +33,31 @@ Fields:
 - `enabled`: optional boolean, defaults to `true`; `false` recognizes URLs but starts
   no scheduler and makes no fetches. Existing archived files remain untouched; their
   outgoing links are still parsed locally at startup using `kind`.
-- `match`: URL regex used to detect documents belonging to this platform
+- `match`: URL regex used for platform selection and canonical URL captures
 - `archive_root`: top-level directory name used in the archive repo
+
+### URL identity and naming
+
+Etherpad expands `${origin}/${pad}` from the full `match` URL. The example
+keeps `p/` and drops export suffixes, queries and fragments. Roots, archived
+URLs and discovered links then share one graph node. The result must be an
+HTTP(S) URL on the same unique platform and stay unchanged on a second pass.
+
+By default Etherpad stores the canonical URL path under `archive_root` with
+`.md` appended. To drop `p/` from filenames, use these platform overrides.
+
+```toml
+# Optional fields on the platform entry, before any nested tables:
+canonical_replacement = '${origin}/${pad}'
+
+[platforms.naming]
+regex = '^https?://[^/]+/p/(?P<pad>[^/?#]+)$'
+replacement = '${pad}.md'
+```
+
+Both rules must match the entire URL. Use `$1` or `${pad}` for captures and
+`$$` for a literal dollar. Unknown captures fail startup. The naming replacement
+supplies the extension. Startup only discovers `*.md` files.
 
 Optional scheduling overrides follow their platform entry (all durations are
 positive integer seconds):
@@ -86,17 +109,23 @@ to it.
 
 Each platform gets one top-level directory named by `archive_root`.
 
-Example:
+With the example defaults, `https://example.invalid/p/KoMa_82.test` becomes
+`example-platform/p/KoMa_82.test.md`. Paths must be relative, with no backslashes,
+empty components, `.` or `..`. Control characters, `%` and `:*?"<>|` are escaped
+as UTF-8 bytes. For example, `:` becomes `%3A` and a literal `%3A` becomes
+`%253A`. Other characters, including Unicode, stay readable.
 
-```text
-example-platform/
-  example-pad.md
-  nested/
-    example-child-pad.md
-```
+### Migration
 
-If a platform has nested pad paths, mirror the path structure with directories.
-Use percent-encoding for path segments that are not safe or stable as raw filenames.
+Before restarting, add the `origin` and `pad` captures to existing Etherpad
+selectors or set `canonical_replacement` explicitly.
+
+Startup uses `git mv` to relocate archives on enabled platforms and rewrites
+URL aliases in TOML frontmatter, preserving other fields and the body. It
+pushes one commit before fetching, which updates scheduling timestamps.
+Occupied or conflicting destinations stop startup before edits. Resolve the
+conflicts and push before restarting. Writes and deletions check the stored
+URL against the expected canonical URL.
 
 ## Pad Files
 

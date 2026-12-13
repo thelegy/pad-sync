@@ -61,10 +61,12 @@ Workload channels are unbounded and do not provide queue-capacity backpressure.
 - The archive repository holds durable Markdown content and configuration; there is
   no separate database.
 - Frontmatter records the source URL and optional title. Platform archive paths are
-  derived from the URL by `PlatformInfo::archive_path`.
-- Graph state is reconstructed from roots and archived links on startup. Scheduling
-  deadlines and platform cooldowns live only in memory; content-change timestamps
-  are read from Git history.
+  derived from the canonical URL by `PlatformInfo::archive_path`. Platform selection
+  supplies canonicalization captures; the backend supplies default replacements
+  and naming rules. Roots and graph insertions normalize URL aliases before scheduling.
+- Startup collects URL and path changes while rebuilding the graph. It commits
+  and pushes them together before scheduling begins. Scheduling deadlines and
+  platform cooldowns live in memory. Git history supplies change timestamps.
 - Each actual Markdown mutation is committed and pushed before its archive operation
   returns. Git failures propagate to the supervisor; pushes are never forced.
 
@@ -75,6 +77,7 @@ Workload channels are unbounded and do not provide queue-capacity backpressure.
 - `src/app.rs`: CLI, logging, shell completions, and service assembly.
 - `src/bootstrap.rs`: archive/config loading and initial graph construction.
 - `src/supervisor.rs`: task spawning, cancellation, shutdown, and failure propagation.
+- `src/url_mapping.rs`: validated regex rewrites and readable path escaping.
 - `src/platform.rs`: platform configuration and URL matching, workload routing,
   per-platform schedulers, archive path mapping, and scheduling/backoff policy.
 - `src/link_store.rs`: in-memory links, reachability, shortest root depths, and
