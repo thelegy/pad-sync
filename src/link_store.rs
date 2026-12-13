@@ -38,7 +38,18 @@ impl Link {
         let mut links = LinkMap::with_capacity(urls.len());
         let store = self.store()?;
         for url in urls {
-            links.insert(store.get_link(url)?);
+            let canonical = match (store.canonicalize)(url) {
+                Ok(canonical) => canonical,
+                Err(error) => {
+                    log::warn!(
+                        "Skipping outgoing link {} from {}: {error:#}",
+                        url,
+                        self.url
+                    );
+                    continue;
+                }
+            };
+            links.insert(store.get_canonical_link(&canonical)?);
         }
 
         *self.lock_links()? = links;
@@ -153,12 +164,16 @@ impl CallbackHandle {
     }
 }
 
+type Canonicalizer = Box<dyn Fn(&Url) -> Result<Url> + Send + Sync>;
+
 #[derive(Debug)]
 pub struct LinkStore {
     pub roots: LinkMap,
     links: Mutex<WeakLinkMap>,
     #[debug(ignore)]
     callbacks: CallbackHandle,
+    #[debug(ignore)]
+    canonicalize: Canonicalizer,
 }
 
 fn get_link_internal(
@@ -209,6 +224,17 @@ impl LinkStore {
         link_callback: impl Fn(&Url) + Send + Sync + 'static,
         unlink_callback: impl Fn(&Url) + Send + Sync + 'static,
     ) -> Arc<LinkStore> {
+        Self::with_canonicalizer(root_urls, link_callback, unlink_callback, |url| {
+            Ok(url.clone())
+        })
+    }
+    /// Root URLs must already be canonical; every subsequent insertion is normalized here.
+    pub fn with_canonicalizer(
+        root_urls: &[Url],
+        link_callback: impl Fn(&Url) + Send + Sync + 'static,
+        unlink_callback: impl Fn(&Url) + Send + Sync + 'static,
+        canonicalize: impl Fn(&Url) -> Result<Url> + Send + Sync + 'static,
+    ) -> Arc<LinkStore> {
         Arc::new_cyclic(|store| {
             let mut roots: LinkMap = Default::default();
             let mut links: WeakLinkMap = Default::default();
@@ -227,6 +253,7 @@ impl LinkStore {
                 roots,
                 links: Mutex::new(links),
                 callbacks,
+                canonicalize: Box::new(canonicalize),
             }
         })
     }
@@ -235,7 +262,7 @@ impl LinkStore {
             .lock()
             .map_err(|_| anyhow!("LinkStore links mutex was poisoned"))
     }
-    pub fn get_link(self: &Arc<Self>, url: &Url) -> Result<Arc<Link>> {
+    fn get_canonical_link(self: &Arc<Self>, url: &Url) -> Result<Arc<Link>> {
         let mut links = self.lock_links()?;
         Ok(get_link_internal(
             Arc::downgrade(self),
@@ -243,6 +270,10 @@ impl LinkStore {
             &mut links,
             url,
         ))
+    }
+    pub fn get_link(self: &Arc<Self>, url: &Url) -> Result<Arc<Link>> {
+        let url = (self.canonicalize)(url)?;
+        self.get_canonical_link(&url)
     }
     pub fn get_all_links(&self) -> Result<HashMap<Url, Arc<Link>>> {
         let mut links = HashMap::new();

@@ -3,7 +3,7 @@ use crate::git_repo::GitRepo;
 use crate::platform::{PlatformConfig, Platforms, PlatformsFile};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use url::Url;
@@ -28,9 +28,42 @@ pub struct Frontmatter {
 }
 
 #[derive(Debug)]
+pub(crate) struct ArchivePathCollision;
+
+impl std::fmt::Display for ArchivePathCollision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("archive path collision")
+    }
+}
+
+#[derive(Debug)]
 pub struct ArchiveRepo {
     pub repo: RwLock<GitRepo>,
     pub registry: Arc<BackendRegistry>,
+}
+
+async fn read_existing(repo: &GitRepo, path: &Path) -> Result<Option<String>> {
+    use std::io::ErrorKind::{IsADirectory, NotADirectory, NotFound};
+    match repo.read_file(path).await {
+        Ok(raw) => Ok(Some(raw)),
+        Err(error) => match error.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
+            Some(NotFound) => Ok(None),
+            Some(IsADirectory | NotADirectory) => Err(error.context(ArchivePathCollision)),
+            _ => Err(error),
+        },
+    }
+}
+
+fn owned_document<'a>(raw: &'a str, expected: &Url) -> Result<(Frontmatter, &'a str)> {
+    let (metadata, body) = markdown_frontmatter::parse::<Frontmatter>(raw)
+        .context("failed to parse archived frontmatter")?;
+    if metadata.url != *expected {
+        return Err(
+            anyhow::anyhow!("belongs to {}, expected {expected}", metadata.url)
+                .context(ArchivePathCollision),
+        );
+    }
+    Ok((metadata, body))
 }
 
 impl ArchiveRepo {
@@ -86,17 +119,40 @@ impl ArchiveRepo {
         &self,
         platforms: &Platforms,
         pathspec: &str,
-    ) -> Result<Vec<(Frontmatter, Option<Vec<Url>>)>> {
+    ) -> Result<Vec<(PathBuf, Frontmatter, Option<Vec<Url>>)>> {
         let repo = self.repo.read().await;
         let rel_paths = repo.ls_files(pathspec).await?;
         let mut documents = Vec::with_capacity(rel_paths.len());
         for rel_path in rel_paths {
             match Self::read_document_from_repo(platforms, &repo, &rel_path).await {
-                Ok(doc) => documents.push(doc),
+                Ok((metadata, links)) => documents.push((rel_path, metadata, links)),
                 Err(e) => log::warn!("Failed to process {}: {}", rel_path.display(), e),
             }
         }
         Ok(documents)
+    }
+
+    pub(crate) async fn migrate_archives(
+        &self,
+        moves: std::collections::BTreeMap<PathBuf, PathBuf>,
+        aliases: Vec<(PathBuf, Url)>,
+    ) -> Result<()> {
+        if moves.is_empty() && aliases.is_empty() {
+            return Ok(());
+        }
+        let mut repo = self.repo.write().await;
+        // Prepare edits before moving files. Keep extra frontmatter fields and the entire body.
+        let mut edits = Vec::with_capacity(aliases.len());
+        for (path, canonical) in aliases {
+            let raw = repo.read_file(&path).await?;
+            let (mut fields, body) = markdown_frontmatter::parse::<toml::Table>(&raw)
+                .with_context(|| format!("Cannot migrate frontmatter in {}", path.display()))?;
+            fields.remove("source_url");
+            fields.insert("url".into(), toml::Value::String(canonical.into()));
+            let updated = format!("+++\n{}+++\n{}", toml::to_string(&fields)?, body);
+            edits.push((path, updated));
+        }
+        repo.migrate_archives(moves, edits).await
     }
 
     pub async fn write_document(
@@ -106,19 +162,13 @@ impl ArchiveRepo {
         content: &str,
     ) -> Result<bool> {
         let mut repo = self.repo.write().await;
-        match repo.read_file(&rel_path).await {
-            Ok(raw) => {
-                let (previous, body): (Frontmatter, _) = markdown_frontmatter::parse(&raw)
-                    .context("failed to parse archived frontmatter")?;
-                if previous == frontmatter && body == content {
-                    return Ok(false);
-                }
+        let rel_path = rel_path.as_ref();
+        if let Some(raw) = read_existing(&repo, rel_path).await? {
+            let (previous, body) = owned_document(&raw, &frontmatter.url)
+                .with_context(|| format!("Cannot update {}", rel_path.display()))?;
+            if previous == frontmatter && body == content {
+                return Ok(false);
             }
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) => {}
-            Err(error) => return Err(error),
         }
         let rendered = format!("+++\n{}+++\n{}", toml::to_string(&frontmatter)?, content);
         repo.write_file(rel_path, rendered).await?;
@@ -127,9 +177,26 @@ impl ArchiveRepo {
         Ok(true)
     }
 
-    pub async fn delete_document(&self, rel_path: impl AsRef<Path>) -> Result<()> {
+    pub async fn delete_document(
+        &self,
+        rel_path: impl AsRef<Path>,
+        expected_url: &Url,
+    ) -> Result<()> {
         let rel_path = rel_path.as_ref();
         let mut repo = self.repo.write().await;
+        let raw = match read_existing(&repo, rel_path).await {
+            Ok(Some(raw)) => raw,
+            Ok(None) => return Ok(()),
+            Err(error) if error.is::<ArchivePathCollision>() => {
+                log::warn!("Skipping deletion of {}: {error:#}", rel_path.display());
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        if let Err(error) = owned_document(&raw, expected_url) {
+            log::warn!("Skipping deletion of {}: {error:#}", rel_path.display());
+            return Ok(());
+        }
         if repo.remove_file(rel_path).await? {
             repo.commit_and_push(&format!("archive delete: {}", rel_path.display()))
                 .await
@@ -157,7 +224,7 @@ pub(crate) mod tests {
         output
     }
 
-    fn commit_count(repo: impl AsRef<Path>, branch: &str) -> usize {
+    pub(crate) fn commit_count(repo: impl AsRef<Path>, branch: &str) -> usize {
         let output = git(repo, &["rev-list", "--count", branch]);
         String::from_utf8(output.stdout)
             .expect("utf8")
@@ -166,7 +233,7 @@ pub(crate) mod tests {
             .expect("count")
     }
 
-    fn sample_frontmatter() -> Result<Frontmatter> {
+    pub(crate) fn sample_frontmatter() -> Result<Frontmatter> {
         Ok(Frontmatter {
             url: Url::parse("https://example.invalid/pad")?,
             title: Some("Pad".into()),
@@ -238,6 +305,7 @@ pub(crate) mod tests {
 [[platforms]]
 name = "example"
 kind = "etherpad"
+canonical_replacement = "$0"
 match = '^https://example\.invalid/.*$'
 archive_root = "example"
 "#,
@@ -299,6 +367,7 @@ archive_root = "example"
 [[platforms]]
 name = "disabled"
 kind = "etherpad"
+canonical_replacement = "$0"
 enabled = false
 match = '^https://example\.invalid/.*$'
 archive_root = "disabled"
@@ -407,6 +476,7 @@ url = "https://example.invalid/root"
 [[platforms]]
 name = "example"
 kind = "etherpad"
+canonical_replacement = "$0"
 match = '^https?://example\.invalid/.*$'
 archive_root = "example"
 "#,
@@ -591,9 +661,55 @@ archive_root = "example"
             .await?;
         assert_eq!(commit_count(archive.remote(), "main"), 2);
 
-        archive.delete_document("pads/pad.md").await?;
+        archive
+            .delete_document("pads/pad.md", &sample_frontmatter()?.url)
+            .await?;
         assert_eq!(commit_count(archive.remote(), "main"), 3);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn git_handles_readable_names_literally() -> Result<()> {
+        let archive = TestArchiveRepo::new().await?;
+        archive
+            .write_document("pads/Übung1.md", sample_frontmatter()?, "Body")
+            .await?;
+        let git = archive.repo.repo.read().await;
+        assert_eq!(
+            git.ls_files("*.md").await?,
+            [PathBuf::from("pads/Übung1.md")]
+        );
+        assert_eq!(git.last_change("pads/Übung[1].md").await?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn conflicting_writes_and_deletions_preserve_the_original() -> Result<()> {
+        let archive = TestArchiveRepo::new().await?;
+        let existing = "pads/group.md/nested.md";
+        archive
+            .write_document(existing, sample_frontmatter()?, "Original")
+            .await?;
+        let mut other = sample_frontmatter()?;
+        other.url.set_path("/other");
+        for conflict in [
+            existing,
+            "pads/group.md",
+            "pads/group.md/nested.md/child.md",
+        ] {
+            let error = archive
+                .write_document(conflict, other.clone(), "Replacement")
+                .await
+                .unwrap_err();
+            assert!(error.is::<ArchivePathCollision>());
+            archive.delete_document(conflict, &other.url).await?;
+            assert!(
+                fs::read_to_string(archive.path().join(existing))
+                    .await?
+                    .ends_with("Original")
+            );
+        }
         Ok(())
     }
 }

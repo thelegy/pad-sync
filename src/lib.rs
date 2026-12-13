@@ -8,3 +8,5 @@ pub mod platform;
 pub mod supervisor;
 
 pub use app::run;
+
+pub mod url_mapping;

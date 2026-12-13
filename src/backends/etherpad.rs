@@ -47,6 +47,14 @@ impl PadBackend for EtherpadBackend {
         "etherpad"
     }
 
+    fn mapping_defaults(&self) -> crate::url_mapping::MappingDefaults {
+        crate::url_mapping::MappingDefaults {
+            canonical_replacement: "${origin}/${pad}",
+            naming_regex: r"^https?://[^/]+/(?P<pad>[^?#]+)$",
+            naming_replacement: "${pad}.md",
+        }
+    }
+
     fn parse_links(&self, url: &Url, content: &str) -> Result<Vec<Url>> {
         static LINK_RE: OnceLock<std::result::Result<Regex, regex::Error>> = OnceLock::new();
         static URL_RE: OnceLock<std::result::Result<Regex, regex::Error>> = OnceLock::new();

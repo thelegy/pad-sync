@@ -67,6 +67,61 @@ impl GitRepo {
             .map(|_| ())
     }
 
+    /// Called once before the schedulers start. Refuse occupied destinations,
+    /// including moves that would require swapping two tracked paths.
+    pub(crate) async fn migrate_archives(
+        &mut self,
+        moves: std::collections::BTreeMap<PathBuf, PathBuf>,
+        edits: Vec<(PathBuf, String)>,
+    ) -> Result<()> {
+        for target in moves.keys() {
+            anyhow::ensure!(
+                !fs::try_exists(self.0.join(target)).await?,
+                "archive destination already exists: {}",
+                target.display()
+            );
+            for parent in target.ancestors().skip(1) {
+                anyhow::ensure!(
+                    !moves.contains_key(parent),
+                    "archive destinations conflict: {} and {}",
+                    parent.display(),
+                    target.display()
+                );
+            }
+        }
+        for (path, updated) in edits {
+            self.write_file(&path, updated).await?;
+            self.unchecked_run_git_ok(
+                "git add",
+                [
+                    "--literal-pathspecs",
+                    "add",
+                    "--",
+                    path.to_str().context("invalid archive path")?,
+                ],
+            )
+            .await?;
+        }
+        for (target, source) in moves {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(self.0.join(parent)).await?;
+            }
+            self.unchecked_run_git_ok(
+                "git mv",
+                [
+                    "mv",
+                    "--",
+                    source.to_str().context("invalid source path")?,
+                    target.to_str().context("invalid destination path")?,
+                ],
+            )
+            .await?;
+        }
+        self.commit("Apply canonical archive URLs and paths")
+            .await?;
+        self.push().await
+    }
+
     pub async fn last_change(
         &self,
         rel_path: impl AsRef<Path>,
@@ -76,7 +131,17 @@ impl GitRepo {
             .to_str()
             .context("archive path is not UTF-8")?;
         let output = self
-            .unchecked_run_git_ok("git log", ["log", "-1", "--format=%ct", "--", path])
+            .unchecked_run_git_ok(
+                "git log",
+                [
+                    "--literal-pathspecs",
+                    "log",
+                    "-1",
+                    "--format=%ct",
+                    "--",
+                    path,
+                ],
+            )
             .await?;
         let timestamp = String::from_utf8(output.stdout)?;
         if timestamp.trim().is_empty() {
@@ -125,12 +190,21 @@ impl GitRepo {
 
     pub async fn ls_files(&self, pathspec: &str) -> Result<Vec<PathBuf>> {
         let ls_files = self
-            .unchecked_run_git_ok("ls-files", ["ls-files", pathspec])
+            .unchecked_run_git_ok("ls-files", ["ls-files", "-z", "--", pathspec])
             .await?;
-        let files: Vec<_> = String::from_utf8(ls_files.stdout)?
-            .lines()
-            .map(PathBuf::from)
-            .collect();
+        let mut files = Vec::new();
+        for entry in ls_files.stdout.split(|&byte| byte == 0) {
+            if entry.is_empty() {
+                continue;
+            }
+            match std::str::from_utf8(entry) {
+                Ok(path) => files.push(PathBuf::from(path)),
+                Err(error) => log::warn!(
+                    "Skipping non-UTF-8 tracked path {:?}: {error}",
+                    String::from_utf8_lossy(entry)
+                ),
+            }
+        }
         Ok(files)
     }
 
