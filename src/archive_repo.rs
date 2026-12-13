@@ -596,4 +596,19 @@ archive_root = "example"
 
         Ok(())
     }
+
+    #[tokio::test]
+    async fn git_handles_readable_names_literally() -> Result<()> {
+        let archive = TestArchiveRepo::new().await?;
+        archive
+            .write_document("pads/Übung1.md", sample_frontmatter()?, "Body")
+            .await?;
+        let git = archive.repo.repo.read().await;
+        assert_eq!(
+            git.ls_files("*.md").await?,
+            [std::path::PathBuf::from("pads/Übung1.md")]
+        );
+        assert_eq!(git.last_change("pads/Übung[1].md").await?, None);
+        Ok(())
+    }
 }

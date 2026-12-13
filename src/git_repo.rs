@@ -76,7 +76,17 @@ impl GitRepo {
             .to_str()
             .context("archive path is not UTF-8")?;
         let output = self
-            .unchecked_run_git_ok("git log", ["log", "-1", "--format=%ct", "--", path])
+            .unchecked_run_git_ok(
+                "git log",
+                [
+                    "--literal-pathspecs",
+                    "log",
+                    "-1",
+                    "--format=%ct",
+                    "--",
+                    path,
+                ],
+            )
             .await?;
         let timestamp = String::from_utf8(output.stdout)?;
         if timestamp.trim().is_empty() {
@@ -125,12 +135,21 @@ impl GitRepo {
 
     pub async fn ls_files(&self, pathspec: &str) -> Result<Vec<PathBuf>> {
         let ls_files = self
-            .unchecked_run_git_ok("ls-files", ["ls-files", pathspec])
+            .unchecked_run_git_ok("ls-files", ["ls-files", "-z", "--", pathspec])
             .await?;
-        let files: Vec<_> = String::from_utf8(ls_files.stdout)?
-            .lines()
-            .map(PathBuf::from)
-            .collect();
+        let mut files = Vec::new();
+        for entry in ls_files.stdout.split(|&byte| byte == 0) {
+            if entry.is_empty() {
+                continue;
+            }
+            match std::str::from_utf8(entry) {
+                Ok(path) => files.push(PathBuf::from(path)),
+                Err(error) => log::warn!(
+                    "Skipping non-UTF-8 tracked path {:?}: {error}",
+                    String::from_utf8_lossy(entry)
+                ),
+            }
+        }
         Ok(files)
     }
 
