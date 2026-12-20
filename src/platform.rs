@@ -330,7 +330,7 @@ impl Scheduler {
         Ok(())
     }
     async fn fetch(&mut self, job: &FetchJob) -> Result<Option<FetchOutcome>> {
-        log::info!("Run job: {:?}", job);
+        log::debug!("Run job: {:?}", job);
         let snapshot = self
             .token
             .run_until_cancelled(self.backend.fetch(&job.url))
@@ -605,56 +605,75 @@ impl Platforms {
                     .run_until_cancelled(work_receiver.recv())
                     .await
                 {
-                    if let Some(platform) = platforms.platform_for_url(workload.url())? {
-                        if platform.enabled {
-                            match &workload {
-                                Workload::Add(url) => log::info!("Add: {}", url),
-                                Workload::Remove(url) => log::info!("Remove: {}", url),
-                            }
-                            platform.send_workload(workload);
-                        }
-                    } else {
-                        log::warn!("Failed to get platform for {}", workload.url())
-                    }
+                    platforms.dispatch(workload)?;
                 }
                 Ok(())
             }
         })?;
         Ok(platforms)
     }
-    pub fn platform_for_url(&self, url: &Url) -> Result<Option<&Platform>> {
-        let matches: Vec<_> = self.regexes.matches(url.as_str()).iter().collect();
-        let index_to_platform = |idx: &usize| {
-            self.platforms
-                .get(*idx)
-                .ok_or_else(|| anyhow!("Failed to find Platform for matched regex"))
-        };
+    fn matching_platforms(&self, url: &Url) -> Result<Vec<&Platform>> {
+        self.regexes
+            .matches(url.as_str())
+            .iter()
+            .map(|idx| {
+                self.platforms
+                    .get(idx)
+                    .ok_or_else(|| anyhow!("Failed to find Platform for matched regex"))
+            })
+            .collect()
+    }
 
-        Ok(match matches.as_slice() {
-            [] => {
-                log::warn!("Url {} matches no platform", url);
-                None
-            }
-            [idx] => Some(index_to_platform(idx)?),
-            idxes => {
-                let platforms = idxes
-                    .iter()
-                    .map(index_to_platform)
-                    .map(|result| result.map(|platform| &platform.info.name))
-                    .collect::<Result<Vec<_>>>()?;
-                log::warn!("Url {} matches multiple platforms: {:?}", url, platforms);
-                None
-            }
+    pub fn platform_for_url(&self, url: &Url) -> Result<Option<&Platform>> {
+        Ok(match self.matching_platforms(url)?.as_slice() {
+            [platform] => Some(*platform),
+            _ => None,
         })
     }
+
+    // Report failed matches at dispatch, after canonicalization and graph loading.
+    fn dispatch(&self, workload: Workload) -> Result<()> {
+        let url = workload.url();
+        match self.matching_platforms(url)?.as_slice() {
+            [] => {
+                if self
+                    .graph
+                    .store
+                    .get()
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|store| store.roots.contains_key(url))
+                {
+                    log::warn!("Configured root {url} matches no platform");
+                } else {
+                    log::debug!("URL {url} matches no platform");
+                }
+            }
+            [platform] => {
+                if platform.enabled {
+                    match &workload {
+                        Workload::Add(url) => log::debug!("Add: {url}"),
+                        Workload::Remove(url) => log::debug!("Remove: {url}"),
+                    }
+                    platform.send_workload(workload);
+                }
+            }
+            platforms => {
+                let names: Vec<_> = platforms.iter().map(|p| &p.info.name).collect();
+                log::warn!("URL {url} matches multiple platforms: {names:?}");
+            }
+        }
+        Ok(())
+    }
+
     pub fn canonicalize(&self, url: &Url) -> Result<Url> {
         match self.platform_for_url(url)? {
             Some(platform) => {
                 let canonical = platform.info.canonicalize(url)?;
-                let owner = self.platform_for_url(&canonical)?;
+                let owners = self.matching_platforms(&canonical)?;
                 anyhow::ensure!(
-                    owner.is_some_and(|other| std::ptr::eq(other, platform)),
-                    "canonical URL changed platform: {canonical}"
+                    matches!(owners.as_slice(), [owner] if std::ptr::eq(*owner, platform)),
+                    "canonical URL changed platform: {canonical} matches {:?}",
+                    owners.iter().map(|p| &p.info.name).collect::<Vec<_>>()
                 );
                 Ok(canonical)
             }
@@ -678,6 +697,79 @@ impl Platforms {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dispatch_reports_each_failed_match_once_at_the_right_level() -> Result<()> {
+        let archive = crate::archive_repo::tests::TestArchiveRepo::new().await?;
+        let repo = Arc::new(ArchiveRepo::new(archive.path()).await?);
+        let config = |name: &str| PlatformConfig {
+            info: PlatformSettings {
+                name: name.into(),
+                match_regex: r"^https://both\.invalid/.*$".into(),
+                archive_root: name.into(),
+                canonical_replacement: Some("$0".into()),
+                naming: None,
+            },
+            enabled: false,
+            kind: "etherpad".into(),
+            scheduling: Default::default(),
+        };
+        let supervisor = crate::supervisor::Supervisor::default();
+        let mut one = config("one");
+        one.info.match_regex = r"^https://(?:alias|both)\.invalid/.*$".into();
+        one.info.canonical_replacement = Some("https://both.invalid/pad".into());
+        let platforms = Platforms::new(&supervisor.handle(), &repo, vec![one, config("two")])?;
+        let error = platforms
+            .canonicalize(&Url::parse("https://alias.invalid/pad")?)
+            .unwrap_err();
+        assert!(error.to_string().contains(r#"["one", "two"]"#), "{error}");
+        let root = Url::parse("https://root.invalid/pad")?;
+        let graph = LinkStore::new(std::slice::from_ref(&root), |_| {}, |_| {});
+        platforms.graph.store.set(Arc::downgrade(&graph)).unwrap();
+
+        // Capture only this test's thread while other tests run in parallel.
+        let thread = std::thread::current().id();
+        let (sender, records) = std::sync::mpsc::channel();
+        env_logger::Builder::new()
+            .filter_module(
+                module_path!().trim_end_matches("::tests"),
+                log::LevelFilter::Debug,
+            )
+            .format(move |_, record| {
+                if std::thread::current().id() == thread {
+                    let _ = sender.send((record.level(), record.args().to_string()));
+                }
+                Ok(())
+            })
+            .try_init()?;
+
+        for (url, level, detail) in [
+            (
+                Url::parse("https://external.invalid/page")?,
+                log::Level::Debug,
+                "no platform",
+            ),
+            (root, log::Level::Warn, "root"),
+            (
+                Url::parse("https://both.invalid/pad")?,
+                log::Level::Warn,
+                r#"["one", "two"]"#,
+            ),
+        ] {
+            platforms.dispatch(Workload::Add(platforms.canonicalize(&url)?))?;
+            let (actual, message) = records.try_recv()?;
+            assert_eq!(actual, level);
+            assert!(
+                message.contains(url.as_str()) && message.contains(detail),
+                "{message}"
+            );
+            assert!(
+                records.try_recv().is_err(),
+                "duplicate diagnostic for {url}"
+            );
+        }
+        Ok(())
+    }
 
     fn test_platform(settings: PlatformSettings) -> Result<PlatformInfo> {
         settings.compile(

@@ -33,8 +33,10 @@ breaks disconnected cycles so their nodes can be dropped too.
 1. Bootstrap wires the graph's monitoring callbacks to `Platforms`, which sends URL
    additions and removals through an unbounded workload channel to its supervised
    router. The router matches each URL against platform regexes and forwards it to
-   that platform's unbounded workload channel. URLs without exactly one match are
-   logged and skipped.
+   that platform's unbounded workload channel. The router skips URLs without exactly
+   one match. It warns for unmatched roots and ambiguous matches. Unmatched external
+   links, workload dispatch, and fetch jobs are logged at debug level. Successful
+   archive updates, deletions, and migrations are logged at info level after the push.
 2. Each enabled platform owns a scheduler with a deadline heap and platform cooldown.
    Disabled platforms have no scheduler. It consumes
    workload updates and graph-change notifications while waiting for the next eligible

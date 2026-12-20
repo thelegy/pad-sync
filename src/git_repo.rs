@@ -27,7 +27,9 @@ impl GitRepo {
         }
 
         self.commit(message).await?;
-        self.push().await
+        self.push().await?;
+        log::info!("{message}");
+        Ok(())
     }
 
     pub async fn commit(&mut self, message: &str) -> Result<()> {
@@ -119,7 +121,9 @@ impl GitRepo {
         }
         self.commit("Apply canonical archive URLs and paths")
             .await?;
-        self.push().await
+        self.push().await?;
+        log::info!("Applied canonical archive URLs and paths");
+        Ok(())
     }
 
     pub async fn last_change(
