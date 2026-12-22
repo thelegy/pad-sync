@@ -21,7 +21,8 @@ use url::Url;
 pub struct PlatformSettings {
     pub name: String,
     #[serde(rename = "match")]
-    pub match_regex: String,
+    pub match_regex: Option<String>,
+    pub domain: Option<String>,
     pub archive_root: String,
     #[serde(default)]
     pub canonical_replacement: Option<String>,
@@ -38,8 +39,23 @@ pub struct PlatformInfo {
 
 impl PlatformSettings {
     fn compile(self, backend: &AnyPadBackend) -> Result<PlatformInfo> {
+        let selector = match (self.match_regex, self.domain) {
+            (Some(pattern), None) => {
+                anyhow::ensure!(
+                    !pattern.trim().is_empty(),
+                    "platform {} has an empty match regex",
+                    self.name
+                );
+                pattern
+            }
+            (None, Some(domain)) => backend.domain_regex(&domain)?,
+            _ => anyhow::bail!(
+                "platform {} requires exactly one of domain or match",
+                self.name
+            ),
+        };
         let mapping = crate::url_mapping::Mapping::new(
-            &self.match_regex,
+            &selector,
             self.canonical_replacement.as_deref(),
             self.naming.as_ref(),
             backend.mapping_defaults(),
@@ -577,15 +593,15 @@ impl Platforms {
     ) -> Result<Arc<Self>> {
         let registry = &repo.registry;
         let graph: SharedGraph = Arc::default();
-        let regexes = RegexSet::new(
-            platform_configs
-                .iter()
-                .map(|config| &config.info.match_regex),
-        )?;
         let platforms: Arc<[_]> = platform_configs
             .into_iter()
             .map(|config| Platform::new(supervisor, repo, registry, config, graph.clone()))
             .collect::<Result<_>>()?;
+        let regexes = RegexSet::new(
+            platforms
+                .iter()
+                .map(|platform| platform.info.mapping.selector()),
+        )?;
         let (work_sender, mut work_receiver) = mpsc::unbounded_channel();
         let cancellation_token = supervisor.token().clone();
         let platforms = Arc::new(Self {
@@ -718,6 +734,87 @@ impl Platforms {
 mod tests {
     use super::*;
 
+    fn configured_platform(fields: &str) -> Result<PlatformInfo> {
+        let config: PlatformConfig = toml::from_str(&format!(
+            "name = 'example'\nkind = 'etherpad'\narchive_root = 'archive'\n{fields}"
+        ))?;
+        test_platform(config.info)
+    }
+
+    #[test]
+    fn etherpad_domain_matches_explicit_selector() -> Result<()> {
+        let explicit = r"match = '^(?P<origin>https?://example\.invalid)/(?P<pad>p/[^/?#]+)(?:/export/etherpad)?(?:[?#].*)?$'";
+        let custom = r"[naming]
+regex = '^https?://[^/]+/p/(?P<pad>[^/?#]+)$'
+replacement = '${pad}.md'";
+        for (naming, path) in [("", "archive/p/Test.md"), (custom, "archive/Test.md")] {
+            let short = configured_platform(&format!("domain = 'Example.invalid'\n{naming}"))?;
+            let long = configured_platform(&format!("{explicit}\n{naming}"))?;
+            for platform in [short, long] {
+                let selector = RegexSet::new([platform.mapping.selector()])?;
+                for (scheme, port) in [("http", 80), ("https", 443)] {
+                    let expected = Url::parse(&format!("{scheme}://example.invalid/p/Test"))?;
+                    for suffix in ["", "?edit#here", "#here", "/export/etherpad?x"] {
+                        let url = Url::parse(&format!(
+                            "{scheme}://example.invalid:{port}/p/Test{suffix}"
+                        ))?;
+                        assert!(selector.is_match(url.as_str()));
+                        let canonical = platform.canonicalize(&url)?;
+                        assert_eq!(canonical, expected);
+                        assert_eq!(platform.archive_path(&canonical)?, PathBuf::from(path));
+                    }
+                }
+                for url in [
+                    "https://sub.example.invalid/p/Test",
+                    "https://exampleXinvalid/p/Test",
+                    "https://example.invalid.other/p/Test",
+                    "https://example.invalid:8443/p/Test",
+                    "ftp://example.invalid/p/Test",
+                    "https://example.invalid/p/",
+                    "https://example.invalid/p/Test/",
+                    "https://example.invalid/p/Test/export/txt",
+                ] {
+                    assert!(!selector.is_match(Url::parse(url)?.as_str()), "{url}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_platform_selectors() {
+        for (fields, reason) in [
+            ("", "exactly one"),
+            ("domain = 'example.invalid'\nmatch = '.*'", "exactly one"),
+            ("match = '['", "invalid platform match regex"),
+            ("match = ''", "empty match regex"),
+        ] {
+            assert!(
+                configured_platform(fields)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(reason)
+            );
+        }
+        for domain in [
+            "",
+            "https://host",
+            "host:80",
+            "host/path",
+            "*.invalid",
+            "a..b",
+            "-bad",
+            "a b",
+            "127.0.0.1",
+        ] {
+            let error = configured_platform(&format!("domain = '{domain}'")).unwrap_err();
+            assert!(
+                error.to_string().contains("invalid Etherpad domain"),
+                "{domain}"
+            );
+        }
+    }
+
     fn test_platform(settings: PlatformSettings) -> Result<PlatformInfo> {
         settings.compile(
             BackendRegistry::default()
@@ -729,7 +826,8 @@ mod tests {
     fn example_platform() -> Result<PlatformInfo> {
         test_platform(PlatformSettings {
             name: "example".into(),
-            match_regex: r"^https://example\.invalid/.*$".into(),
+            match_regex: Some(r"^https://example\.invalid/.*$".into()),
+            domain: None,
             archive_root: "example".into(),
             canonical_replacement: Some("$0".into()),
             naming: None,

@@ -32,6 +32,7 @@ pub fn failure_scope(error: &anyhow::Error) -> FailureScope {
 #[allow(async_fn_in_trait)]
 pub trait PadBackend: Send + Sync {
     fn kind(&self) -> &'static str;
+    fn domain_regex(&self, domain: &str) -> Result<String>;
     fn mapping_defaults(&self) -> crate::url_mapping::MappingDefaults;
     fn parse_links(&self, url: &Url, content: &str) -> Result<Vec<Url>>;
 
@@ -46,6 +47,12 @@ impl PadBackend for AnyPadBackend {
     fn kind(&self) -> &'static str {
         match self {
             AnyPadBackend::Etherpad(backend) => backend.kind(),
+        }
+    }
+
+    fn domain_regex(&self, domain: &str) -> Result<String> {
+        match self {
+            Self::Etherpad(backend) => backend.domain_regex(domain),
         }
     }
 

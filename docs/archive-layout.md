@@ -25,15 +25,28 @@ Move any existing hand-written file at this path before starting pad-sync.
 
 Describes how a pad backend is recognized and where its archived data lives in the repo.
 
-Example:
+For standard Etherpad deployments, specify a bare ASCII DNS name.
 
 ```toml
 [[platforms]]
 name = "example-platform"
 kind = "etherpad"
-match = '^(?P<origin>https?://example\.invalid)/(?P<pad>p/[^/?#]+)(?:/export/etherpad)?(?:[?#].*)?$'
+domain = "example.invalid"
 archive_root = "example-platform"
 ```
+
+Set exactly one of `domain` or `match`. For custom deployments, replace the
+`domain` line above with a regex. The equivalent explicit rule is
+
+```toml
+match = '^(?P<origin>https?://example\.invalid)/(?P<pad>p/[^/?#]+)(?:/export/etherpad)?(?:[?#].*)?$'
+```
+
+Both forms match HTTP and HTTPS on the exact host, excluding subdomains.
+URL parsing lowercases hosts and removes default ports (HTTP 80, HTTPS 443).
+Other ports require a custom regex. The path must be `/p/<id>` with one
+nonempty segment and optionally `/export/etherpad`. A trailing slash and
+other export formats do not match. Queries and fragments are accepted.
 
 Fields:
 
@@ -42,13 +55,14 @@ Fields:
 - `enabled`: optional boolean, defaults to `true`; `false` recognizes URLs but starts
   no scheduler and makes no fetches. Existing archived files remain untouched; their
   outgoing links are still parsed locally at startup using `kind`.
+- `domain`: literal Etherpad host without scheme, credentials, port or path
 - `match`: URL regex used for platform selection and canonical URL captures
 - `archive_root`: top-level directory name used in the archive repo
 
 ### URL identity and naming
 
-Etherpad expands `${origin}/${pad}` from the full `match` URL. The example
-keeps `p/` and drops export suffixes, queries and fragments. Roots, archived
+Etherpad expands `${origin}/${pad}` from either selector. The default
+keeps the scheme and `p/` and drops export suffixes, queries and fragments. Roots, archived
 URLs and discovered links then share one graph node. The result must be an
 HTTP(S) URL on the same unique platform and stay unchanged on a second pass.
 
