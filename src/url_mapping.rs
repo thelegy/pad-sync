@@ -50,6 +50,10 @@ impl Mapping {
         })
     }
 
+    pub(crate) fn selector(&self) -> &str {
+        self.selector.as_str()
+    }
+
     fn canonical_once(&self, url: &Url) -> Result<Url> {
         let rendered = rewrite(&self.selector, &self.canonical_replacement, url.as_str())?;
         let canonical = Url::parse(&rendered).context("canonical replacement is not a URL")?;

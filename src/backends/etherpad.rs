@@ -47,6 +47,25 @@ impl PadBackend for EtherpadBackend {
         "etherpad"
     }
 
+    fn domain_regex(&self, domain: &str) -> Result<String> {
+        let valid = domain.len() <= 253
+            && domain.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+        if !valid || !matches!(url::Host::parse(domain), Ok(url::Host::Domain(_))) {
+            bail!("invalid Etherpad domain {domain:?}, expected a bare DNS name");
+        }
+        Ok(format!(
+            r"^(?P<origin>https?://{})/(?P<pad>p/[^/?#]+)(?:/export/etherpad)?(?:[?#].*)?$",
+            regex::escape(&domain.to_ascii_lowercase())
+        ))
+    }
+
     fn mapping_defaults(&self) -> crate::url_mapping::MappingDefaults {
         crate::url_mapping::MappingDefaults {
             canonical_replacement: "${origin}/${pad}",
