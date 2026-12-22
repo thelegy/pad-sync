@@ -32,6 +32,30 @@ impl GitRepo {
         Ok(())
     }
 
+    pub(crate) async fn commit_report(&mut self, path: &str) -> Result<()> {
+        let message = "Update unmatched URLs";
+        self.unchecked_run_git_ok("git add report", ["add", "-f", "--", path])
+            .await?;
+        self.unchecked_run_git_ok(
+            "git commit report",
+            [
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "-m",
+                message,
+                "--only",
+                "--",
+                path,
+            ],
+        )
+        .await?;
+        self.push().await?;
+        log::info!("{message}");
+        Ok(())
+    }
+
     pub async fn commit(&mut self, message: &str) -> Result<()> {
         self.unchecked_run_git_ok(
             "git commit",
@@ -160,6 +184,14 @@ impl GitRepo {
                 .checked_add(std::time::Duration::from_secs(seconds))
                 .context("git timestamp exceeds clock range")?,
         ))
+    }
+
+    pub(crate) async fn is_symlink(&self, path: &Path) -> Result<bool> {
+        match fs::symlink_metadata(self.0.join(path)).await {
+            Ok(meta) => Ok(meta.is_symlink()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub async fn read_file(&self, rel_path: impl AsRef<Path>) -> Result<String> {
