@@ -10,16 +10,16 @@ use std::path::PathBuf;
     about = "Crawl pads and archive them into a git repository"
 )]
 pub struct Cli {
-    #[arg(long, default_value = ".")]
-    pub archive_repo: PathBuf,
-
     #[command(subcommand)]
     pub command: Command,
 }
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
-    Serve,
+    Serve {
+        /// Path to the archive Git repository.
+        archive_repo: PathBuf,
+    },
     Completions {
         #[arg(value_enum)]
         shell: CompletionShell,
@@ -44,9 +44,9 @@ pub async fn run() -> Result<()> {
             generate_completions(shell);
             Ok(())
         }
-        Command::Serve => {
+        Command::Serve { archive_repo } => {
             let supervisor = Supervisor::default();
-            let _x = bootstrap(supervisor.handle(), &cli.archive_repo).await?;
+            let _x = bootstrap(supervisor.handle(), &archive_repo).await?;
             supervisor.run().await?;
             Ok(())
         }
@@ -66,5 +66,29 @@ fn generate_completions(shell: CompletionShell) {
             generate(shells::PowerShell, &mut cmd, "pad-sync", &mut stdout)
         }
         CompletionShell::Elvish => generate(shells::Elvish, &mut cmd, "pad-sync", &mut stdout),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serve_requires_an_archive_path() {
+        let error = Cli::try_parse_from(["pad-sync", "serve"]).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+
+        let cli = Cli::try_parse_from(["pad-sync", "serve", "."]).unwrap();
+        assert!(
+            matches!(cli.command, Command::Serve { archive_repo } if archive_repo == std::path::Path::new("."))
+        );
+    }
+
+    #[test]
+    fn completions_needs_no_archive() {
+        Cli::try_parse_from(["pad-sync", "completions", "zsh"]).unwrap();
     }
 }

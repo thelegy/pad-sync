@@ -9,6 +9,9 @@ independent cooldowns.
 
 ## Startup and supervision
 
+`pad-sync serve <ARCHIVE_REPO>` requires the path to the archive Git repository.
+Use `pad-sync serve .` to select the current directory.
+
 `app::run` creates a `Supervisor` and calls `bootstrap` before running supervised
 tasks. Bootstrap opens the archive repository, fetches and hard-resets it to upstream,
 loads roots and platform configuration, and creates the platform schedulers and
