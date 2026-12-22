@@ -51,7 +51,11 @@ breaks disconnected cycles so their nodes can be dropped too.
    trigger workload callbacks; a successful graph update wakes schedulers to recompute
    depth-based deadlines.
    Graph-update failures are logged; retrieval failures preserve prior links and content.
-4. `ArchiveRepo` holds a shared `RwLock<GitRepo>`. Its write lock covers content
+4. Bootstrap excludes `unmatched.md` from discovery and rebuilds it after cleanup.
+   A supervised task batches graph updates for two seconds, then regenerates the
+   report from reachable URLs. Only changed reports get a separate commit and push.
+   Startup reconciles any updates still pending at shutdown.
+5. `ArchiveRepo` holds a shared `RwLock<GitRepo>`. Its write lock covers content
    comparison, file mutation, commit, and push, serializing writes across platforms.
    Unchanged documents cause no mutation. Removals are handled by the owning scheduler,
    which rechecks reachability before calling the archive deletion method under the

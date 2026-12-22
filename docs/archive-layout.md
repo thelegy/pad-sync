@@ -9,8 +9,17 @@ The archive repo is the data store, not the application repo, so its root stays 
 ```text
 platforms.toml
 roots.toml
+unmatched.md
 <archive_root>/
 ```
+
+### `unmatched.md`
+
+pad-sync reserves this path for a generated list of reachable URLs that match
+no platform, including unmatched roots. Hosts and their URLs are sorted.
+Full URLs, including query strings, enter Git history. The file keeps only its
+heading when the list is empty. The report is tracked even if ignored by Git.
+Move any existing hand-written file at this path before starting pad-sync.
 
 ### `platforms.toml`
 

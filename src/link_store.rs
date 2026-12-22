@@ -31,9 +31,14 @@ impl Link {
             .ok_or_else(|| anyhow!("Link store has already been dropped"))
     }
     pub fn set_links(&self, urls: &[Url]) -> Result<()> {
+        self.replace_links(urls).map(|_| ())
+    }
+    fn replace_links(&self, urls: &[Url]) -> Result<bool> {
         if urls.is_empty() {
-            self.lock_links()?.clear();
-            return Ok(());
+            let mut links = self.lock_links()?;
+            let changed = !links.is_empty();
+            links.clear();
+            return Ok(changed);
         }
         let mut links = LinkMap::with_capacity(urls.len());
         let store = self.store()?;
@@ -52,8 +57,10 @@ impl Link {
             links.insert(store.get_canonical_link(&canonical)?);
         }
 
-        *self.lock_links()? = links;
-        Ok(())
+        let mut current = self.lock_links()?;
+        let changed = current.0 != links.0;
+        *current = links;
+        Ok(changed)
     }
 }
 
@@ -169,6 +176,7 @@ type Canonicalizer = Box<dyn Fn(&Url) -> Result<Url> + Send + Sync>;
 #[derive(Debug)]
 pub struct LinkStore {
     pub roots: LinkMap,
+    pub(crate) report_dirty: tokio::sync::Notify,
     links: Mutex<WeakLinkMap>,
     #[debug(ignore)]
     callbacks: CallbackHandle,
@@ -251,6 +259,7 @@ impl LinkStore {
 
             Self {
                 roots,
+                report_dirty: Default::default(),
                 links: Mutex::new(links),
                 callbacks,
                 canonicalize: Box::new(canonicalize),
@@ -296,10 +305,15 @@ impl LinkStore {
         self.callbacks.unlink(&link.url);
     }
     pub fn update_document_links(&self, url: &Url, urls: &[Url]) -> Result<()> {
-        if let Some(link) = self.get_all_links()?.get(url) {
-            link.set_links(urls)?;
+        let changed = match self.get_all_links()?.get(url) {
+            Some(link) => link.replace_links(urls)?,
+            None => false,
+        };
+        self.cleanup_non_reachable_links()?;
+        if changed {
+            self.report_dirty.notify_one();
         }
-        self.cleanup_non_reachable_links()
+        Ok(())
     }
 
     /// Shortest link distance from any root; cycles and unreachable nodes are excluded.

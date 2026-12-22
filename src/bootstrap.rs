@@ -75,6 +75,29 @@ pub async fn bootstrap(
     repo.migrate_archives(moves, aliases).await?;
     link_store.cleanup_non_reachable_links()?;
     drop(bootstrap_links);
+    repo.write_unmatched(platforms.unmatched_report(&link_store)?)
+        .await?;
+    supervisor.spawn({
+        let repo = repo.clone();
+        let graph = link_store.clone();
+        let platforms = platforms.clone();
+        let token = supervisor.token().clone();
+        async move {
+            // Only cancel the wait. Let any in-flight Git write finish.
+            while token
+                .run_until_cancelled(async {
+                    graph.report_dirty.notified().await;
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                })
+                .await
+                .is_some()
+            {
+                repo.write_unmatched(platforms.unmatched_report(&graph)?)
+                    .await?;
+            }
+            Ok(())
+        }
+    })?;
     platforms.graph.ready.cancel();
     Ok(PadSync {
         _repo: repo,
@@ -88,6 +111,72 @@ mod tests {
     use crate::archive_repo::{Frontmatter, tests::TestArchiveRepo};
     use crate::supervisor::Supervisor;
     use url::Url;
+
+    #[tokio::test]
+    async fn unmatched_report_batches_graph_updates_and_reconciles_on_restart() -> Result<()> {
+        use crate::archive_repo::tests::commit_count;
+        use tokio::{
+            fs,
+            time::{Duration, sleep, timeout},
+        };
+
+        let archive = TestArchiveRepo::new().await?;
+        let root = Url::parse("https://z.invalid/root")?;
+        fs::write(archive.path().join("platforms.toml"), "platforms = []").await?;
+        fs::write(
+            archive.path().join("roots.toml"),
+            format!("[[roots]]\nurl = '{root}'"),
+        )
+        .await?;
+        archive
+            .repo
+            .write()
+            .await
+            .commit_and_push("Configure root")
+            .await?;
+        let report = archive.path().join("unmatched.md");
+        let supervisor = Supervisor::default();
+        let service = bootstrap(supervisor.handle(), archive.path()).await?;
+        let original = fs::read_to_string(&report).await?;
+        assert!(original.ends_with("## z.invalid (1)\n\n- <https://z.invalid/root>\n"));
+        let before = commit_count(archive.remote(), "main");
+        let a = Url::parse("https://a.invalid/a")?;
+        let b = Url::parse("https://a.invalid/b")?;
+        service
+            ._link_store
+            .update_document_links(&root, &[Url::parse("https://gone.invalid")?])?;
+        service
+            ._link_store
+            .update_document_links(&root, &[b, a.clone(), a])?;
+        let token = supervisor.handle().token().clone();
+        let observe = async {
+            let result = timeout(Duration::from_secs(10), async {
+                while commit_count(archive.remote(), "main") == before {
+                    sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await;
+            token.cancel();
+            result
+        };
+        let (observed, running) = tokio::join!(observe, supervisor.run());
+        observed?;
+        running?;
+        assert_eq!(commit_count(archive.remote(), "main"), before + 1);
+        assert_eq!(
+            fs::read_to_string(&report).await?,
+            original.replace(
+                "## z",
+                "## a.invalid (2)\n\n- <https://a.invalid/a>\n- <https://a.invalid/b>\n\n## z"
+            )
+        );
+        for _ in 0..2 {
+            bootstrap(Supervisor::default().handle(), archive.path()).await?;
+            assert_eq!(fs::read_to_string(&report).await?, original);
+            assert_eq!(commit_count(archive.remote(), "main"), before + 2);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn roots_frontmatter_and_discovered_aliases_share_graph_nodes() -> Result<()> {
@@ -193,7 +282,7 @@ replacement = 'new/${pad}.md'
         assert_eq!(fields["title"].as_str(), Some("Notes"));
         assert_eq!(fields["extra"].as_str(), Some("keep"));
         assert_eq!(body, "# Body\n\nhttps://example.invalid/other?edit\n");
-        assert_eq!(commit_count(archive.remote(), "main"), 3);
+        assert_eq!(commit_count(archive.remote(), "main"), 4);
         assert!(
             !archive
                 .write_document(target, sample_frontmatter()?, "Body")
@@ -201,7 +290,7 @@ replacement = 'new/${pad}.md'
         );
         let restart = Supervisor::default();
         bootstrap(restart.handle(), archive.path()).await?;
-        assert_eq!(commit_count(archive.remote(), "main"), 3);
+        assert_eq!(commit_count(archive.remote(), "main"), 4);
 
         archive
             .write_document("old/duplicate.md", sample_frontmatter()?, "Duplicate")
@@ -218,7 +307,7 @@ replacement = 'new/${pad}.md'
             original
         );
         assert!(archive.path().join("old/duplicate.md").exists());
-        assert_eq!(commit_count(archive.remote(), "main"), 4);
+        assert_eq!(commit_count(archive.remote(), "main"), 5);
         Ok(())
     }
 }

@@ -612,6 +612,26 @@ impl Platforms {
         })?;
         Ok(platforms)
     }
+    pub(crate) fn unmatched_report(&self, graph: &LinkStore) -> Result<String> {
+        use std::collections::BTreeMap;
+        let mut hosts = BTreeMap::<String, Vec<Url>>::new();
+        for url in graph.depths()?.into_keys() {
+            if !self.regexes.is_match(url.as_str()) {
+                let host = url.host_str().unwrap_or("No host").to_owned();
+                hosts.entry(host).or_default().push(url);
+            }
+        }
+        let mut report = String::new();
+        for (host, mut urls) in hosts {
+            urls.sort();
+            report.push_str(&format!("\n## {host} ({})\n\n", urls.len()));
+            for url in urls {
+                report.push_str(&format!("- <{url}>\n"));
+            }
+        }
+        Ok(report)
+    }
+
     fn matching_platforms(&self, url: &Url) -> Result<Vec<&Platform>> {
         self.regexes
             .matches(url.as_str())
