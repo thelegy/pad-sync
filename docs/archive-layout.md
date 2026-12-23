@@ -4,6 +4,19 @@ This document defines the layout of the external archive repository managed by t
 
 The archive repo is the data store, not the application repo, so its root stays flat and human-browseable.
 
+## Checkout and recovery
+
+Give pad-sync exclusive use of a Git checkout with an upstream branch. Fetch
+and push must address the same repository. Push configuration changes from a
+separate checkout. Startup fetches and resets to upstream, discarding tracked
+edits and unpushed commits. A failed push stops the service.
+
+If startup reports untracked files, move them aside and restart. Even ignored
+files can block startup if they conflict with upstream, are Markdown or archive
+configuration, or lie under a platform root with custom naming. New pads and
+the generated report are committed even if ignored. Use regular files and
+directories for archive paths.
+
 ## Top-Level Layout
 
 ```text
@@ -142,6 +155,12 @@ as UTF-8 bytes. For example, `:` becomes `%3A` and a literal `%3A` becomes
 
 Before restarting, add the `origin` and `pad` captures to existing Etherpad
 selectors or set `canonical_replacement` explicitly.
+
+Startup validates tracked Markdown before migration or cleanup. It checks every
+`*.md` under an archive root and legacy pads with `url` or `source_url`
+frontmatter elsewhere. Each pad must be readable and match exactly one platform.
+Keep a disabled platform definition to preserve its archived links. Fix all
+reported files and push the repairs before restarting.
 
 Startup uses `git mv` to relocate archives on enabled platforms and rewrites
 URL aliases in TOML frontmatter, preserving other fields and the body. It

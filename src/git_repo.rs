@@ -13,32 +13,30 @@ impl GitRepo {
         Ok(GitRepo(root))
     }
 
-    pub async fn commit_and_push(&mut self, message: &str) -> Result<()> {
-        self.unchecked_run_git_ok("git add -A", ["add", "-A"])
+    pub(crate) async fn commit_and_push(&mut self, path: &Path, message: &str) -> Result<bool> {
+        let path = path.to_str().context("invalid archive path")?;
+        self.unchecked_run_git_ok("git add", ["--literal-pathspecs", "add", "-f", "--", path])
             .await?;
-
+        // Git may normalize line endings back to the existing blob.
         let diff = self
-            .unchecked_run_git(["diff", "--cached", "--quiet"])
+            .unchecked_run_git([
+                "--literal-pathspecs",
+                "diff",
+                "--cached",
+                "--quiet",
+                "--",
+                path,
+            ])
             .await?;
         match diff.status.code() {
-            Some(0) => return Ok(()),
+            Some(0) => return Ok(false),
             Some(1) => {}
-            _ => return Err(git_error("git diff --cached --quiet", diff)),
+            _ => return Err(Self::git_error("git diff", &diff)),
         }
-
-        self.commit(message).await?;
-        self.push().await?;
-        log::info!("{message}");
-        Ok(())
-    }
-
-    pub(crate) async fn commit_report(&mut self, path: &str) -> Result<()> {
-        let message = "Update unmatched URLs";
-        self.unchecked_run_git_ok("git add report", ["add", "-f", "--", path])
-            .await?;
         self.unchecked_run_git_ok(
-            "git commit report",
+            "git commit",
             [
+                "--literal-pathspecs",
                 "-c",
                 "commit.gpgsign=false",
                 "commit",
@@ -53,7 +51,7 @@ impl GitRepo {
         .await?;
         self.push().await?;
         log::info!("{message}");
-        Ok(())
+        Ok(true)
     }
 
     pub async fn commit(&mut self, message: &str) -> Result<()> {
@@ -80,17 +78,79 @@ impl GitRepo {
     }
 
     pub async fn hard_reset_to_upstream(&mut self) -> Result<()> {
+        // Git would otherwise walk up to the enclosing repository and reset it.
+        anyhow::ensure!(
+            fs::try_exists(self.0.join(".git")).await?,
+            "The archive path must be the root of a Git checkout"
+        );
         self.fetch().await?;
 
+        // Reset can overwrite untracked files (even ignored ones) in the way
+        // of an upstream file or directory. Leave them for manual recovery.
+        let untracked = self.untracked_files().await?;
+        if !untracked.is_empty() {
+            let tree = self
+                .unchecked_run_git_ok(
+                    "git ls-tree",
+                    ["ls-tree", "-rz", "--name-only", "@{upstream}"],
+                )
+                .await?;
+            let upstream = paths(&tree)?;
+            for path in &untracked {
+                let reserved = path.to_string_lossy().ends_with(".md")
+                    || matches!(path.to_str(), Some("roots.toml" | "platforms.toml"));
+                let collision = upstream
+                    .iter()
+                    .any(|p| path.starts_with(p) || p.starts_with(path));
+                anyhow::ensure!(
+                    !reserved && !collision,
+                    "Move untracked {} out of the archive checkout before restarting",
+                    path.display()
+                );
+            }
+        }
+
         self.unchecked_run_git_ok("git reset", ["reset", "--quiet", "--hard", "@{upstream}"])
-            .await
-            .map(|_| ())
+            .await?;
+        // Ignore rules themselves may have changed on reset.
+        if !untracked.is_empty() {
+            let status = self
+                .unchecked_run_git_ok(
+                    "git status",
+                    ["status", "--porcelain", "--untracked-files=all"],
+                )
+                .await?;
+            anyhow::ensure!(
+                status.stdout.is_empty(),
+                "Move untracked files out of the archive checkout before restarting:\n{}",
+                String::from_utf8_lossy(&status.stdout)
+            );
+        }
+        Ok(())
     }
 
     pub async fn push(&mut self) -> Result<()> {
-        self.unchecked_run_git_ok("git push", ["push", "--quiet"])
-            .await
-            .map(|_| ())
+        // A default push can succeed on an entirely different branch.
+        let branches = self
+            .unchecked_run_git_ok(
+                "git for-each-ref",
+                [
+                    "for-each-ref",
+                    "--format=%(HEAD)%(upstream:remotename) %(upstream:remoteref)",
+                    "refs/heads",
+                ],
+            )
+            .await?;
+        let (remote, branch) = std::str::from_utf8(&branches.stdout)?
+            .lines()
+            .find_map(|line| line.strip_prefix('*')?.split_once(' '))
+            .context("archive branch has no upstream")?;
+        self.unchecked_run_git_ok(
+            "git push",
+            ["push", "--quiet", "--", remote, &format!("HEAD:{branch}")],
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Called once before the schedulers start. Refuse occupied destinations,
@@ -101,6 +161,7 @@ impl GitRepo {
         edits: Vec<(PathBuf, String)>,
     ) -> Result<()> {
         for target in moves.keys() {
+            self.check_path(target).await?;
             anyhow::ensure!(
                 !fs::try_exists(self.0.join(target)).await?,
                 "archive destination already exists: {}",
@@ -186,15 +247,25 @@ impl GitRepo {
         ))
     }
 
-    pub(crate) async fn is_symlink(&self, path: &Path) -> Result<bool> {
-        match fs::symlink_metadata(self.0.join(path)).await {
-            Ok(meta) => Ok(meta.is_symlink()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e.into()),
+    async fn check_path(&self, path: &Path) -> Result<()> {
+        let mut current = self.0.clone();
+        for component in path {
+            current.push(component);
+            match fs::symlink_metadata(&current).await {
+                Ok(meta) => anyhow::ensure!(
+                    !meta.is_symlink(),
+                    "Refusing archive path through symlink: {}",
+                    path.display()
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e.into()),
+            }
         }
+        Ok(())
     }
 
     pub async fn read_file(&self, rel_path: impl AsRef<Path>) -> Result<String> {
+        self.check_path(rel_path.as_ref()).await?;
         Ok(fs::read_to_string(self.0.join(rel_path)).await?)
     }
 
@@ -225,23 +296,17 @@ impl GitRepo {
     }
 
     pub async fn ls_files(&self, pathspec: &str) -> Result<Vec<PathBuf>> {
-        let ls_files = self
-            .unchecked_run_git_ok("ls-files", ["ls-files", "-z", "--", pathspec])
+        let files = self
+            .unchecked_run_git_ok("git ls-files", ["ls-files", "-z", "--", pathspec])
             .await?;
-        let mut files = Vec::new();
-        for entry in ls_files.stdout.split(|&byte| byte == 0) {
-            if entry.is_empty() {
-                continue;
-            }
-            match std::str::from_utf8(entry) {
-                Ok(path) => files.push(PathBuf::from(path)),
-                Err(error) => log::warn!(
-                    "Skipping non-UTF-8 tracked path {:?}: {error}",
-                    String::from_utf8_lossy(entry)
-                ),
-            }
-        }
-        Ok(files)
+        paths(&files)
+    }
+
+    pub(crate) async fn untracked_files(&self) -> Result<Vec<PathBuf>> {
+        let files = self
+            .unchecked_run_git_ok("git ls-files", ["ls-files", "-z", "--others"])
+            .await?;
+        paths(&files)
     }
 
     async fn unchecked_run_git<const N: usize>(&self, args: [&str; N]) -> Result<Output> {
@@ -279,7 +344,18 @@ impl GitRepo {
     }
 }
 
-fn git_error(command: &str, output: Output) -> anyhow::Error {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    anyhow::anyhow!("{} failed: {}", command, stderr.trim())
+fn paths(output: &Output) -> Result<Vec<PathBuf>> {
+    let entries = output.stdout.split(|&b| b == 0).filter(|p| !p.is_empty());
+    // Keep Unix names intact for collision checks and per-document diagnostics.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(entries
+            .map(|p| std::ffi::OsStr::from_bytes(p).into())
+            .collect())
+    }
+    #[cfg(not(unix))]
+    entries
+        .map(|p| Ok(PathBuf::from(std::str::from_utf8(p)?)))
+        .collect()
 }

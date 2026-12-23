@@ -128,12 +128,7 @@ mod tests {
             format!("[[roots]]\nurl = '{root}'"),
         )
         .await?;
-        archive
-            .repo
-            .write()
-            .await
-            .commit_and_push("Configure root")
-            .await?;
+        archive.commit_fixture();
         let report = archive.path().join("unmatched.md");
         let supervisor = Supervisor::default();
         let service = bootstrap(supervisor.handle(), archive.path()).await?;
@@ -174,6 +169,7 @@ mod tests {
             bootstrap(Supervisor::default().handle(), archive.path()).await?;
             assert_eq!(fs::read_to_string(&report).await?, original);
             assert_eq!(commit_count(archive.remote(), "main"), before + 2);
+            archive.assert_clean_and_pushed();
         }
         Ok(())
     }
@@ -203,6 +199,7 @@ url = 'https://pads.invalid/p/root/export/etherpad'
 "#,
         )
         .await?;
+        archive.commit_fixture();
         // A partial selector match must not prevent loading the valid aliases.
         let root = Frontmatter {
             url: Url::parse("https://pads.invalid/p/root?editor=1")?,
@@ -262,6 +259,7 @@ replacement = 'new/${pad}.md'
         let in_place = archive.path().join("pads/new/other.md");
         fs::create_dir_all(in_place.parent().unwrap()).await?;
         fs::write(&in_place, "---\nsource_url: https://example.invalid/other?edit\ntitle: Notes\nextra: keep\n---\n# Body\n\nhttps://example.invalid/other?edit\n").await?;
+        archive.commit_fixture();
         let mut alias = sample_frontmatter()?;
         alias.url.set_fragment(Some("section"));
         archive.write_document("old/pad.md", alias, "Body").await?;
@@ -282,7 +280,8 @@ replacement = 'new/${pad}.md'
         assert_eq!(fields["title"].as_str(), Some("Notes"));
         assert_eq!(fields["extra"].as_str(), Some("keep"));
         assert_eq!(body, "# Body\n\nhttps://example.invalid/other?edit\n");
-        assert_eq!(commit_count(archive.remote(), "main"), 4);
+        assert_eq!(commit_count(archive.remote(), "main"), 5);
+        archive.assert_clean_and_pushed();
         assert!(
             !archive
                 .write_document(target, sample_frontmatter()?, "Body")
@@ -290,7 +289,7 @@ replacement = 'new/${pad}.md'
         );
         let restart = Supervisor::default();
         bootstrap(restart.handle(), archive.path()).await?;
-        assert_eq!(commit_count(archive.remote(), "main"), 4);
+        assert_eq!(commit_count(archive.remote(), "main"), 5);
 
         archive
             .write_document("old/duplicate.md", sample_frontmatter()?, "Duplicate")
@@ -307,7 +306,7 @@ replacement = 'new/${pad}.md'
             original
         );
         assert!(archive.path().join("old/duplicate.md").exists());
-        assert_eq!(commit_count(archive.remote(), "main"), 5);
+        assert_eq!(commit_count(archive.remote(), "main"), 6);
         Ok(())
     }
 }

@@ -73,18 +73,12 @@ impl ArchiveRepo {
     pub(crate) async fn write_unmatched(&self, body: String) -> Result<()> {
         let path = Path::new(REPORT);
         let mut repo = self.repo.write().await;
-        anyhow::ensure!(
-            !repo.is_symlink(path).await?,
-            "Refusing to overwrite symlink {REPORT}"
-        );
         let rendered = format!("{HEADER}{body}");
         match read_existing(&repo, path)
             .await?
             .map(|raw| raw.replace("\r\n", "\n"))
         {
-            Some(raw) if raw == rendered && !repo.ls_files(REPORT).await?.is_empty() => {
-                return Ok(());
-            }
+            Some(raw) if raw == rendered => return Ok(()),
             Some(raw) => anyhow::ensure!(
                 raw.starts_with(HEADER),
                 "Refusing to overwrite existing {REPORT}"
@@ -92,7 +86,8 @@ impl ArchiveRepo {
             None => {}
         }
         repo.write_file(path, rendered).await?;
-        repo.commit_report(REPORT).await
+        repo.commit_and_push(path, "Update unmatched URLs").await?;
+        Ok(())
     }
 
     pub async fn new(root: impl AsRef<Path>) -> Result<Self> {
@@ -115,6 +110,23 @@ impl ArchiveRepo {
         let repo = self.repo.read().await;
         let file_contents = repo.read_file("platforms.toml").await?;
         let toml: PlatformsFile = toml::from_str(&file_contents)?;
+        // Custom naming rules can emit any extension, even for an ignored path.
+        let custom = toml
+            .platforms
+            .iter()
+            .filter(|p| p.info.naming.is_some())
+            .collect::<Vec<_>>();
+        if !custom.is_empty() {
+            for path in repo.untracked_files().await? {
+                anyhow::ensure!(
+                    !custom
+                        .iter()
+                        .any(|p| path.starts_with(&p.info.archive_root)),
+                    "Move untracked {} out of the archive checkout before restarting",
+                    path.display()
+                );
+            }
+        }
         Ok(toml.platforms)
     }
 
@@ -124,23 +136,44 @@ impl ArchiveRepo {
         rel_path: impl AsRef<Path>,
     ) -> Result<(Frontmatter, Option<Vec<Url>>)> {
         let repo = self.repo.read().await;
-        Self::read_document_from_repo(platforms, &repo, rel_path).await
+        Self::read_document_from_repo(platforms, &repo, rel_path.as_ref())
+            .await?
+            .context("not an archived pad")
     }
 
     async fn read_document_from_repo(
         platforms: &Platforms,
         repo: &GitRepo,
-        rel_path: impl AsRef<Path>,
-    ) -> Result<(Frontmatter, Option<Vec<Url>>)> {
+        rel_path: &Path,
+    ) -> Result<Option<(Frontmatter, Option<Vec<Url>>)>> {
         let raw = repo.read_file(rel_path).await?;
-        let (metadata, content): (Frontmatter, _) =
-            markdown_frontmatter::parse(&raw).context("failed to parse frontmatter")?;
+        let document = markdown_frontmatter::parse::<Frontmatter>(&raw);
+        let managed = platforms
+            .iter()
+            .any(|platform| rel_path.starts_with(&platform.info.archive_root));
+        // Outside configured roots, skip only identifiable non-pad Markdown.
+        // Valid legacy pads go through the normal parser, including YAML extras.
+        type Keys = std::collections::BTreeMap<String, serde::de::IgnoredAny>;
+        if document.is_err()
+            && !managed
+            && let Ok((fields, _)) = markdown_frontmatter::parse::<Keys>(&raw)
+            && !fields.contains_key("url")
+            && !fields.contains_key("source_url")
+        {
+            return Ok(None);
+        }
+        let (metadata, content) = document.context("failed to parse frontmatter")?;
         let url = &metadata.url;
-        let links = platforms
+        let platform = platforms
             .platform_for_url(url)?
-            .map(|platform| platform.backend.parse_links(url, content))
-            .transpose()?;
-        Ok((metadata, links))
+            .with_context(|| format!("archive URL does not match exactly one platform: {url}"))?;
+        if platform.enabled && platforms.canonicalize(url)? != *url {
+            // Alias migration must also preserve fields that Frontmatter ignores.
+            markdown_frontmatter::parse::<toml::Table>(&raw)
+                .context("cannot migrate frontmatter to TOML")?;
+        }
+        let links = platform.backend.parse_links(url, content)?;
+        Ok(Some((metadata, Some(links))))
     }
 
     pub async fn read_documents(
@@ -151,15 +184,26 @@ impl ArchiveRepo {
         let repo = self.repo.read().await;
         let rel_paths = repo.ls_files(pathspec).await?;
         let mut documents = Vec::with_capacity(rel_paths.len());
+        let mut errors = Vec::new();
         for rel_path in rel_paths {
+            if rel_path.to_str().is_none() {
+                errors.push(format!("non-UTF-8 archive path: {rel_path:?}"));
+                continue;
+            }
             if rel_path == Path::new(REPORT) {
                 continue;
             }
             match Self::read_document_from_repo(platforms, &repo, &rel_path).await {
-                Ok((metadata, links)) => documents.push((rel_path, metadata, links)),
-                Err(e) => log::warn!("Failed to process {}: {}", rel_path.display(), e),
+                Ok(Some((metadata, links))) => documents.push((rel_path, metadata, links)),
+                Ok(None) => {}
+                Err(error) => errors.push(format!("{}: {error:#}", rel_path.display())),
             }
         }
+        anyhow::ensure!(
+            errors.is_empty(),
+            "Archive validation failed. Fix and push these files before restarting:\n{}",
+            errors.join("\n")
+        );
         Ok(documents)
     }
 
@@ -203,9 +247,8 @@ impl ArchiveRepo {
         }
         let rendered = format!("+++\n{}+++\n{}", toml::to_string(&frontmatter)?, content);
         repo.write_file(rel_path, rendered).await?;
-        repo.commit_and_push(&format!("archive update: {}", frontmatter.url))
-            .await?;
-        Ok(true)
+        repo.commit_and_push(rel_path, &format!("archive update: {}", frontmatter.url))
+            .await
     }
 
     pub async fn delete_document(
@@ -229,11 +272,10 @@ impl ArchiveRepo {
             return Ok(());
         }
         if repo.remove_file(rel_path).await? {
-            repo.commit_and_push(&format!("archive delete: {}", rel_path.display()))
-                .await
-        } else {
-            Ok(())
+            repo.commit_and_push(rel_path, &format!("archive delete: {}", rel_path.display()))
+                .await?;
         }
+        Ok(())
     }
 }
 
@@ -324,16 +366,134 @@ pub(crate) mod tests {
         pub fn remote(&self) -> &Path {
             self.remote_path.as_ref()
         }
+
+        pub fn commit_fixture(&self) {
+            git(self.path(), &["add", "-A"]);
+            git(
+                self.path(),
+                &["-c", "commit.gpgsign=false", "commit", "-m", "fixture"],
+            );
+            git(self.path(), &["push", "origin", "main"]);
+        }
+
+        pub fn assert_clean_and_pushed(&self) {
+            let status = git(self.path(), &["status", "--porcelain", "-uall"]);
+            assert_eq!(String::from_utf8_lossy(&status.stdout), "");
+            assert_eq!(
+                git(self.path(), &["rev-parse", "HEAD"]).stdout,
+                git(self.remote(), &["rev-parse", "main"]).stdout
+            );
+        }
     }
 
     #[tokio::test]
-    async fn report_commit_only_tracks_the_generated_path() -> Result<()> {
+    async fn commits_only_the_intended_path() -> Result<()> {
         let archive = TestArchiveRepo::new().await?;
         fs::write(archive.path().join(".gitignore"), "unmatched.md\n").await?;
+        git(archive.path(), &["add", ".gitignore"]);
         fs::write(archive.path().join("unrelated"), "local").await?;
         archive.write_unmatched(String::new()).await?;
-        let files = git(archive.remote(), &["diff", "--name-only", "main~", "main"]);
-        assert_eq!(files.stdout, b"unmatched.md\n");
+        let changed = || git(archive.remote(), &["diff", "--name-only", "main~", "main"]).stdout;
+        assert_eq!(changed(), b"unmatched.md\n");
+        let path = "pads/a[1].md";
+        archive
+            .write_document(path, sample_frontmatter()?, "body")
+            .await?;
+        assert_eq!(changed(), b"pads/a[1].md\n");
+        archive
+            .delete_document(path, &sample_frontmatter()?.url)
+            .await?;
+        assert_eq!(changed(), b"pads/a[1].md\n");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restart_preserves_and_reports_untracked_writes_even_when_ignored() -> Result<()> {
+        let archive = TestArchiveRepo::new().await?;
+        let root = archive.path();
+        let local = root.join(".DS_Store");
+        fs::write(root.join(".git/info/exclude"), "pads/\n.DS_Store\n").await?;
+        fs::write(&local, "metadata").await?;
+        fs::create_dir(root.join("pads")).await?;
+        for path in ["pads/partial.md", "notes.txt"] {
+            let file = root.join(path);
+            fs::write(&file, "unfinished").await?;
+            let error = ArchiveRepo::new(root).await.unwrap_err();
+            assert!(error.to_string().contains(path), "{error:#}");
+            assert_eq!(fs::read_to_string(&file).await?, "unfinished");
+            fs::remove_file(file).await?;
+        }
+        ArchiveRepo::new(root).await?;
+        assert_eq!(fs::read_to_string(&local).await?, "metadata");
+        archive.assert_clean_and_pushed();
+
+        // Upstream starts tracking an ignored file that exists locally.
+        git(root, &["add", "-f", ".DS_Store"]);
+        archive.commit_fixture();
+        git(root, &["reset", "--hard", "HEAD~"]);
+        fs::write(&local, "local").await?;
+        let error = ArchiveRepo::new(root).await.unwrap_err();
+        assert!(error.to_string().contains(".DS_Store"), "{error:#}");
+        assert_eq!(fs::read_to_string(local).await?, "local");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_parents_stop_startup_before_migration_or_cleanup() -> Result<()> {
+        let archive = TestArchiveRepo::new().await?;
+        let root = archive.path();
+        fs::create_dir_all(root.join("pads/p")).await?;
+        let config = r#"
+[[platforms]]
+name = "pads"
+kind = "etherpad"
+domain = "example.invalid"
+archive_root = "pads"
+"#;
+        let parent = "---\ntitle: Missing URL\n---\nhttps://example.invalid/p/child\n";
+        let child = "---\nsource_url: https://example.invalid/p/child\n---\nChild\n";
+        let legacy =
+            "---\nsource_url: https://example.invalid/p/old\nauthors: {42: Alice}\n---\nOld\n";
+        let alias = "---\nsource_url: https://example.invalid/p/alias?edit\nextra: null\n---\n";
+        let unknown =
+            "---\nsource_url: https://old.invalid/p/root\n---\nhttps://example.invalid/p/child\n";
+        for (path, body) in [
+            ("platforms.toml", config),
+            (
+                "roots.toml",
+                "[[roots]]\nurl = 'https://example.invalid/p/root'\n",
+            ),
+            ("pads/p/root.md", parent),
+            ("pads/p/child.md", child),
+            ("legacy.md", legacy),
+            ("alias.md", alias),
+            ("unknown.md", unknown),
+            ("README.md", "# Notes"),
+        ] {
+            fs::write(root.join(path), body).await?;
+        }
+        fs::write(root.join("pads/p/broken.md"), [0xff]).await?;
+        archive.commit_fixture();
+
+        let result = crate::bootstrap::bootstrap(Supervisor::default().handle(), root).await;
+        let error = result
+            .err()
+            .context("startup accepted an incomplete graph")?
+            .to_string();
+        for path in [
+            "pads/p/root.md",
+            "pads/p/broken.md",
+            "alias.md",
+            "unknown.md",
+        ] {
+            assert!(error.contains(path), "{error}");
+        }
+        assert!(!error.contains("README.md"), "{error}");
+        assert!(!error.contains("legacy.md"), "{error}");
+        assert!(root.join("pads/p/child.md").exists());
+        assert!(root.join("legacy.md").exists());
+        assert_eq!(commit_count(archive.remote(), "main"), 2);
+        archive.assert_clean_and_pushed();
         Ok(())
     }
 
@@ -353,6 +513,12 @@ archive_root = "example"
 "#,
         )
         .await?;
+        fs::write(
+            archive.path().join("README.md"),
+            "---\ntitle: Guide\n---\nNotes",
+        )
+        .await?;
+        archive.commit_fixture();
         for (name, body) in [
             ("orphan", "body"),
             ("a", "[b](https://example.invalid/b)"),
@@ -375,7 +541,7 @@ archive_root = "example"
         let observe = async {
             let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 loop {
-                    if commit_count(archive.remote(), "main") == 8 {
+                    if commit_count(archive.remote(), "main") == 9 {
                         break;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -391,6 +557,8 @@ archive_root = "example"
         for name in ["orphan", "a", "b"] {
             assert!(!archive.path().join(format!("example/{name}.md")).exists());
         }
+        assert!(archive.path().join("README.md").exists());
+        archive.assert_clean_and_pushed();
         drop(service);
         Ok(())
     }
@@ -453,6 +621,9 @@ archive_root = "disabled"
         let expected = std::time::UNIX_EPOCH
             .checked_add(std::time::Duration::from_secs(expected.trim().parse()?))
             .context("clock range")?;
+        // A CRLF checkout can differ on disk but stage the same blob.
+        git(archive.path(), &["config", "core.autocrlf", "true"]);
+        fs::remove_file(archive.path().join("pads/pad.md")).await?;
         let reopened = ArchiveRepo::new(archive.path()).await?;
         assert_eq!(
             reopened
@@ -486,6 +657,7 @@ archive_root = "disabled"
                 .await?,
             Some(expected)
         );
+        archive.assert_clean_and_pushed();
         Ok(())
     }
 
@@ -521,10 +693,14 @@ kind = "etherpad"
 canonical_replacement = "$0"
 match = '^https?://example\.invalid/.*$'
 archive_root = "example"
+[platforms.naming]
+regex = '^https?://example\.invalid/(?P<pad>.*)$'
+replacement = '${pad}.txt'
 "#,
         )
         .await?;
 
+        archive.commit_fixture();
         let supervisor = Supervisor::default();
         let platforms = Platforms::new(
             &supervisor.handle(),
@@ -537,6 +713,15 @@ archive_root = "example"
                 .platform_for_url(&url::Url::parse("https://example.invalid/root")?)?
                 .is_some()
         );
+        fs::write(archive.path().join(".git/info/exclude"), "example/\n").await?;
+        fs::create_dir(archive.path().join("example")).await?;
+        fs::write(archive.path().join("example/root.txt"), "partial").await?;
+        let error = ArchiveRepo::new(archive.path())
+            .await?
+            .load_platforms()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("example/root.txt"), "{error:#}");
         Ok(())
     }
 
@@ -582,6 +767,12 @@ archive_root = "example"
     #[tokio::test]
     async fn fetched_documents_only_commit_changes() -> Result<()> {
         let archive = TestArchiveRepo::new().await?;
+        fs::write(archive.path().join(".git/info/exclude"), "pads/\n").await?;
+        // A successful default push need not update the branch we reset from.
+        git(
+            archive.path(),
+            &["config", "remote.origin.push", "HEAD:refs/heads/other"],
+        );
         let mut metadata = Frontmatter {
             url: Url::parse("https://example.invalid/pad")?,
             title: Some("Pad".into()),
@@ -591,12 +782,15 @@ archive_root = "example"
                 .write_document("pads/pad.md", metadata.clone(), "First\n")
                 .await?
         );
+        archive.assert_clean_and_pushed();
+        git(archive.remote(), &["show", "main:pads/pad.md"]);
         assert!(
             !archive
                 .write_document("pads/pad.md", metadata.clone(), "First\n")
                 .await?
         );
         assert_eq!(commit_count(archive.remote(), "main"), 2);
+        archive.assert_clean_and_pushed();
         assert!(
             archive
                 .write_document("pads/pad.md", metadata.clone(), "Second\n")
@@ -609,6 +803,7 @@ archive_root = "example"
                 .await?
         );
         assert_eq!(commit_count(archive.remote(), "main"), 4);
+        archive.assert_clean_and_pushed();
         let raw = fs::read_to_string(archive.path().join("pads/pad.md")).await?;
         assert!(raw.contains("\nurl = "));
         assert!(!raw.contains("source_url"));
@@ -685,6 +880,7 @@ archive_root = "example"
         assert!(format!("{error:#}").contains("git push"));
         assert_eq!(git(archive.remote(), &["rev-parse", "main"]).stdout, latest);
         ArchiveRepo::new(archive.path()).await?;
+        archive.assert_clean_and_pushed();
         assert_eq!(git(archive.path(), &["rev-parse", "HEAD"]).stdout, latest);
         assert!(
             fs::read_to_string(archive.path().join("pads/pad.md"))
@@ -707,6 +903,7 @@ archive_root = "example"
             .delete_document("pads/pad.md", &sample_frontmatter()?.url)
             .await?;
         assert_eq!(commit_count(archive.remote(), "main"), 3);
+        archive.assert_clean_and_pushed();
 
         Ok(())
     }
