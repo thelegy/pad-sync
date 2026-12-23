@@ -55,8 +55,9 @@ impl Supervisor {
                 _ = Self::join_next(&result, &mut self.tasks) => {},
             }
         }
-        self.receiver.close();
+        // A concurrent registration must see cancellation if it sees a closed queue.
         self.token.cancel();
+        self.receiver.close();
         let graceful = async { while Self::join_next(&result, &mut self.tasks).await.is_some() {} };
         if timeout(Duration::from_secs(5), graceful).await.is_err() {
             log::warn!("Stopping the supervisor took too long");
@@ -129,11 +130,35 @@ pub struct SupervisorHandle {
 }
 impl SupervisorHandle {
     pub fn spawn(&self, task: impl Future<Output = Result<()>> + Send + 'static) -> Result<()> {
-        self.sender
-            .send(Task(Box::pin(task)))
-            .map_err(|error| anyhow!("Failed to spawn task: {error}"))
+        if let Err(error) = self.sender.send(Task(Box::pin(task)))
+            && !self.cancel.is_cancelled()
+        {
+            return Err(anyhow!("Failed to spawn task: {error}"));
+        }
+        Ok(())
     }
     pub fn token(&self) -> &CancellationToken {
         &self.cancel
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn late_registration_only_succeeds_during_shutdown() -> Result<()> {
+        let supervisor = Supervisor::default();
+        let startup = supervisor.handle();
+        supervisor.handle().spawn(async move {
+            startup.token().cancel();
+            startup.sender.closed().await;
+            startup.spawn(async { Ok(()) })
+        })?;
+        supervisor.run().await?;
+
+        let disconnected = Supervisor::default().handle();
+        assert!(disconnected.spawn(async { Ok(()) }).is_err());
+        Ok(())
     }
 }
