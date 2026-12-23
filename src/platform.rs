@@ -6,8 +6,7 @@ use anyhow::{Result, anyhow};
 use futures::future::pending;
 use regex::RegexSet;
 use serde::Deserialize;
-use std::collections::binary_heap::PeekMut;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, Weak};
@@ -100,6 +99,7 @@ pub struct PlatformsFile {
 #[derive(Debug, Clone)]
 pub struct FetchJob {
     url: Url,
+    depth: u32,
     scheduled_time: time::Instant,
     interval: Duration,
     last_change: SystemTime,
@@ -108,34 +108,14 @@ pub struct FetchJob {
     initial_fetch: bool,
 }
 impl FetchJob {
-    pub fn time_until_scheduled(&self) -> Duration {
-        self.scheduled_time
-            .saturating_duration_since(time::Instant::now())
-    }
-    fn reschedule(&mut self, depth: u32, policy: &SchedulingPolicy) -> Result<()> {
+    fn reschedule(&mut self, policy: &SchedulingPolicy) -> Result<()> {
         self.initial_fetch = false;
-        self.interval = policy.document_interval(self.last_change, self.checked_at, depth);
+        self.interval = policy.document_interval(self.last_change, self.checked_at, self.depth);
         self.scheduled_time = self
             .last_check
             .checked_add(self.interval)
             .ok_or_else(|| anyhow!("document schedule exceeds clock range"))?;
         Ok(())
-    }
-}
-impl PartialEq for FetchJob {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-impl Eq for FetchJob {}
-impl PartialOrd for FetchJob {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for FetchJob {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.scheduled_time.cmp(&other.scheduled_time).reverse()
     }
 }
 
@@ -230,7 +210,6 @@ impl SchedulingPolicy {
 #[derive(Debug, Default)]
 pub struct GraphContext {
     pub store: OnceLock<Weak<LinkStore>>,
-    changed: tokio::sync::Notify,
     pub ready: CancellationToken,
 }
 type SharedGraph = Arc<GraphContext>;
@@ -274,7 +253,8 @@ impl PlatformBackoff {
 #[derive(Debug)]
 pub struct Scheduler {
     token: CancellationToken,
-    heap: BinaryHeap<FetchJob>,
+    jobs: HashMap<Url, FetchJob>,
+    deadlines: BTreeSet<(time::Instant, Url)>,
     work_receiver: mpsc::UnboundedReceiver<Workload>,
     backend: Arc<AnyPadBackend>,
     repo: Arc<ArchiveRepo>,
@@ -291,10 +271,10 @@ impl Scheduler {
         repo: Arc<ArchiveRepo>,
         platform: PlatformInfo,
     ) -> Self {
-        let heap: BinaryHeap<FetchJob> = BinaryHeap::new();
         Self {
             token,
-            heap,
+            jobs: HashMap::new(),
+            deadlines: BTreeSet::new(),
             work_receiver,
             backend,
             repo,
@@ -326,22 +306,15 @@ impl Scheduler {
                     .await?
                     .unwrap_or_else(SystemTime::now);
             }
-            let depth = self
-                .graph
-                .store
-                .get()
-                .and_then(Weak::upgrade)
-                .map(|graph| graph.depth(&job.url))
-                .transpose()?
-                .flatten()
-                .unwrap_or_default();
-            job.reschedule(depth, &self.backoff.policy)?;
+            job.reschedule(&self.backoff.policy)?;
             log::debug!(
-                "Rescheduled {} after {:?} ({outcome:?})",
+                "Rescheduled {} after {:?} at depth {} ({outcome:?})",
                 job.url,
-                job.interval
+                job.interval,
+                job.depth
             );
-            self.heap.push(job);
+            // next_job applies queued changes to this job before choosing a deadline.
+            self.queue(job);
         }
         Ok(())
     }
@@ -395,57 +368,85 @@ impl Scheduler {
             }
         }))
     }
+
+    fn queue(&mut self, job: FetchJob) {
+        self.deadlines.insert((job.scheduled_time, job.url.clone()));
+        self.jobs.insert(job.url.clone(), job);
+    }
+
+    fn unschedule(&mut self, url: Url) -> Option<FetchJob> {
+        let job = self.jobs.remove(&url)?;
+        self.deadlines.remove(&(job.scheduled_time, url));
+        Some(job)
+    }
+
     async fn process_workload(&mut self, workload: Workload) -> Result<()> {
-        let path = match self.platform.archive_path(workload.url()) {
-            Ok(path) => path,
+        let archive_path = |url: &Url| match self.platform.archive_path(url) {
+            Ok(path) => Some(path),
             Err(error) => {
-                log::warn!(
-                    "Skipping {}: cannot map archive path: {error:#}",
-                    workload.url()
-                );
-                return Ok(());
+                log::warn!("Skipping {url}: cannot map archive path: {error:#}");
+                None
             }
         };
         match workload {
-            Workload::Add(url) => {
-                if self.heap.iter().all(|x| x.url != url) {
-                    let Some(scheduled_time) =
-                        time::Instant::now().checked_add(Duration::from_secs(1))
-                    else {
-                        return Err(anyhow!("Unable to schedule {}: clock range exceeded", url));
-                    };
-                    let last_change = self
-                        .repo
-                        .repo
-                        .read()
-                        .await
-                        .last_change(path)
-                        .await?
-                        .unwrap_or(self.started_at);
-                    self.heap.push(FetchJob {
-                        url,
-                        scheduled_time,
-                        interval: POLL_INTERVAL,
-                        last_change,
-                        last_check: time::Instant::now(),
-                        checked_at: SystemTime::now(),
-                        initial_fetch: true,
-                    });
+            Workload::Add(url, depth) => {
+                let Some(path) = archive_path(&url) else {
+                    return Ok(());
+                };
+                if self.jobs.contains_key(&url) {
+                    return Ok(());
+                }
+                let scheduled_time = time::Instant::now()
+                    .checked_add(Duration::from_secs(1))
+                    .ok_or_else(|| anyhow!("Unable to schedule {url}: clock range exceeded"))?;
+                let last_change = self
+                    .repo
+                    .repo
+                    .read()
+                    .await
+                    .last_change(path)
+                    .await?
+                    .unwrap_or(self.started_at);
+                self.queue(FetchJob {
+                    url,
+                    depth,
+                    scheduled_time,
+                    interval: POLL_INTERVAL,
+                    last_change,
+                    last_check: time::Instant::now(),
+                    checked_at: SystemTime::now(),
+                    initial_fetch: true,
+                });
+            }
+            Workload::DepthChanged(url, depth) => {
+                if let Some(mut job) = self.unschedule(url) {
+                    job.depth = depth;
+                    if !job.initial_fetch {
+                        job.reschedule(&self.backoff.policy)?;
+                        log::debug!(
+                            "Rescheduled {} after {:?} at depth {depth}",
+                            job.url,
+                            job.interval
+                        );
+                    }
+                    self.queue(job);
                 }
             }
             Workload::Remove(url) => {
+                let Some(path) = archive_path(&url) else {
+                    return Ok(());
+                };
                 if self.token.is_cancelled() {
                     return Ok(());
                 }
+                // A later Add starts a fresh job even if deletion is no longer safe.
+                self.unschedule(url.clone());
                 // A queued removal may predate a new incoming link. A dropped
                 // graph (including shutdown) is not evidence of unreachability.
                 if let Some(graph) = self.graph.store.get().and_then(Weak::upgrade)
                     && graph.depth(&url)?.is_none()
                 {
-                    self.heap.retain(|x| x.url != url);
                     self.repo.delete_document(&path, &url).await?;
-                } else if self.graph.store.get().is_none() {
-                    self.heap.retain(|x| x.url != url);
                 }
             }
         }
@@ -453,46 +454,21 @@ impl Scheduler {
     }
     async fn next_job(&mut self) -> Result<Option<FetchJob>> {
         loop {
-            // Register before reading depths so a change during rescheduling wakes us too.
-            let changed = self.graph.changed.notified();
-            if let Some(graph) = self.graph.store.get().and_then(Weak::upgrade) {
-                let depths = graph.depths()?;
-                let jobs = std::mem::take(&mut self.heap);
-                for mut job in jobs {
-                    if let Some(depth) = depths.get(&job.url) {
-                        if job.initial_fetch {
-                            self.heap.push(job);
-                            continue;
-                        }
-                        job.interval = self.backoff.policy.document_interval(
-                            job.last_change,
-                            job.checked_at,
-                            *depth,
-                        );
-                        job.scheduled_time =
-                            job.last_check.checked_add(job.interval).ok_or_else(|| {
-                                anyhow!("Unable to reschedule {}: clock range exceeded", job.url)
-                            })?;
-                        self.heap.push(job);
-                    }
-                }
-            }
             let next_job = async {
-                let Some(job) = self.heap.peek_mut() else {
+                let Some((deadline, url)) = self.deadlines.first() else {
                     return pending().await;
                 };
-
-                time::sleep(job.time_until_scheduled().max(self.backoff.remaining())).await;
-                PeekMut::pop(job)
+                let wait = deadline.saturating_duration_since(time::Instant::now());
+                time::sleep(wait.max(self.backoff.remaining())).await;
+                url.clone()
             };
             select! {
                 biased;
                 _ = self.token.cancelled() => return Ok(None),
-                _ = changed => {},
                 Some(workload) = self.work_receiver.recv() => {
                     self.process_workload(workload).await?;
                 },
-                job = next_job => return Ok(Some(job)),
+                url = next_job => return Ok(self.unschedule(url)),
             }
         }
     }
@@ -550,14 +526,14 @@ impl Platform {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Workload {
-    Add(Url),
+    Add(Url, u32),
+    DepthChanged(Url, u32),
     Remove(Url),
 }
 impl Workload {
     pub fn url(&self) -> &Url {
         match self {
-            Workload::Add(url) => url,
-            Workload::Remove(url) => url,
+            Self::Add(url, _) | Self::DepthChanged(url, _) | Self::Remove(url) => url,
         }
     }
 }
@@ -566,8 +542,6 @@ impl Workload {
 pub struct Platforms {
     platforms: Arc<[Platform]>,
     regexes: RegexSet,
-    work_sender: mpsc::UnboundedSender<Workload>,
-    cancellation_token: CancellationToken,
     pub graph: SharedGraph,
 }
 impl DerefMut for Platforms {
@@ -598,31 +572,11 @@ impl Platforms {
                 .iter()
                 .map(|platform| platform.info.mapping.selector()),
         )?;
-        let (work_sender, mut work_receiver) = mpsc::unbounded_channel();
-        let cancellation_token = supervisor.token().clone();
-        let platforms = Arc::new(Self {
+        Ok(Arc::new(Self {
             platforms,
             regexes,
-            work_sender,
-            cancellation_token,
             graph,
-        });
-
-        supervisor.spawn({
-            let platforms = platforms.clone();
-            let supervisor = supervisor.clone();
-            async move {
-                while let Some(Some(workload)) = supervisor
-                    .token()
-                    .run_until_cancelled(work_receiver.recv())
-                    .await
-                {
-                    platforms.dispatch(workload)?;
-                }
-                Ok(())
-            }
-        })?;
-        Ok(platforms)
+        }))
     }
     pub(crate) fn unmatched_report(&self, graph: &LinkStore) -> Result<String> {
         use std::collections::BTreeMap;
@@ -668,9 +622,7 @@ impl Platforms {
         let url = workload.url();
         match self.matching_platforms(url)?.as_slice() {
             [] => {
-                if let Some(store) = self.graph.store.get().and_then(Weak::upgrade)
-                    && store.depth(url)? == Some(0)
-                {
+                if matches!(workload, Workload::Add(_, 0)) {
                     log::warn!("Configured root {url} matches no platform");
                 } else {
                     log::debug!("URL {url} matches no platform");
@@ -679,12 +631,16 @@ impl Platforms {
             [platform] => {
                 if platform.enabled {
                     match &workload {
-                        Workload::Add(url) => log::debug!("Add: {url}"),
+                        Workload::Add(url, depth) => log::debug!("Add: {url} at depth {depth}"),
+                        Workload::DepthChanged(url, depth) => {
+                            log::debug!("Depth changed: {url} to {depth}")
+                        }
                         Workload::Remove(url) => log::debug!("Remove: {url}"),
                     }
                     platform.send_workload(workload);
                 }
             }
+            _ if matches!(workload, Workload::DepthChanged(..)) => {}
             platforms => {
                 let names: Vec<_> = platforms.iter().map(|p| &p.info.name).collect();
                 log::warn!("URL {url} matches multiple platforms: {names:?}");
@@ -720,30 +676,17 @@ impl Platforms {
             .collect()
     }
 
-    pub(crate) fn publish(&self, changes: GraphChanges) {
-        if !changes.membership_changed() && changes.depth_changed.is_empty() {
-            return;
+    pub(crate) fn publish(&self, changes: GraphChanges) -> Result<()> {
+        for (url, depth) in changes.added {
+            self.dispatch(Workload::Add(url, depth))?;
         }
-        for url in changes.added.keys() {
-            self.add_monitored_url(url);
+        for (url, depth) in changes.depth_changed {
+            self.dispatch(Workload::DepthChanged(url, depth))?;
         }
-        for url in &changes.removed {
-            self.remove_monitored_url(url);
+        for url in changes.removed {
+            self.dispatch(Workload::Remove(url))?;
         }
-        self.graph.changed.notify_waiters();
-    }
-
-    pub fn add_monitored_url(&self, url: &Url) {
-        if let Err(e) = self.work_sender.send(Workload::Add(url.clone())) {
-            log::warn!("Failed to add monitored_url: {}", e);
-        }
-    }
-    pub fn remove_monitored_url(&self, url: &Url) {
-        if let Err(e) = self.work_sender.send(Workload::Remove(url.clone()))
-            && !self.cancellation_token.is_cancelled()
-        {
-            log::warn!("Failed to remove monitored_url: {}", e);
-        }
+        Ok(())
     }
 }
 
@@ -851,22 +794,40 @@ replacement = '${pad}.md'";
         })
     }
 
-    fn test_platforms(graph: SharedGraph) -> (Arc<Platforms>, mpsc::UnboundedReceiver<Workload>) {
-        let (work_sender, receiver) = mpsc::unbounded_channel();
+    fn test_platforms() -> Result<(Arc<Platforms>, mpsc::UnboundedReceiver<Workload>)> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let info = example_platform()?;
         let platforms = Arc::new(Platforms {
-            platforms: Arc::default(),
-            regexes: RegexSet::empty(),
-            work_sender,
-            cancellation_token: CancellationToken::new(),
-            graph,
+            regexes: RegexSet::new([info.mapping.selector()])?,
+            platforms: [Platform {
+                backend: BackendRegistry::default().backend_for_kind("etherpad")?,
+                info,
+                enabled: true,
+                work_sender: Some(sender),
+            }]
+            .into(),
+            graph: Arc::default(),
         });
-        (platforms, receiver)
+        Ok((platforms, receiver))
+    }
+
+    fn test_scheduler(repo: Arc<ArchiveRepo>) -> Result<(Scheduler, Arc<Platforms>)> {
+        let (platforms, receiver) = test_platforms()?;
+        let mut scheduler = Scheduler::new(
+            CancellationToken::new(),
+            receiver,
+            platforms[0].backend.clone(),
+            repo,
+            platforms[0].info.clone(),
+        );
+        scheduler.graph = platforms.graph.clone();
+        Ok((scheduler, platforms))
     }
 
     #[test]
-    fn graph_publishes_only_completed_membership_changes_in_order() -> Result<()> {
+    fn graph_publishes_completed_membership_and_depth_changes_in_order() -> Result<()> {
         use futures::FutureExt;
-        let (platforms, mut work) = test_platforms(Arc::default());
+        let (platforms, mut work) = test_platforms()?;
         let root = Url::parse("https://example.invalid/root")?;
         let a = root.join("a")?;
         let b = root.join("b")?;
@@ -879,25 +840,22 @@ replacement = '${pad}.md'";
                 (orphan.clone(), [orphan.clone()].into()),
             ]
             .into(),
-            platforms.clone(),
+            platforms,
         )?;
-        for url in [&a, &b, &root] {
-            assert_eq!(work.try_recv()?, Workload::Add(url.clone()));
+        for (url, depth) in [(&a, 1), (&b, 1), (&root, 0)] {
+            assert_eq!(work.try_recv()?, Workload::Add(url.clone(), depth));
         }
         assert_eq!(work.try_recv()?, Workload::Remove(orphan.clone()));
 
-        let unchanged = platforms.graph.changed.notified();
         store.update_document_links(&root, &[a.clone(), b.clone(), a.clone()])?;
-        assert!(unchanged.now_or_never().is_none());
+        assert!(work.is_empty());
         store.update_document_links(&root, std::slice::from_ref(&a))?;
-        // Holding a scheduler's snapshot must not delay the next removals.
-        let snapshot = store.depths()?;
-        assert_eq!(snapshot[&b], 2);
+        assert_eq!(work.try_recv()?, Workload::DepthChanged(b.clone(), 2));
         assert!(work.is_empty());
         assert!(store.report_dirty.notified().now_or_never().is_none());
 
         store.update_document_links(&root, std::slice::from_ref(&orphan))?;
-        assert_eq!(work.try_recv()?, Workload::Add(orphan));
+        assert_eq!(work.try_recv()?, Workload::Add(orphan, 1));
         assert_eq!(work.try_recv()?, Workload::Remove(a));
         assert_eq!(work.try_recv()?, Workload::Remove(b));
         assert!(store.report_dirty.notified().now_or_never().is_some());
@@ -906,22 +864,23 @@ replacement = '${pad}.md'";
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn removals_recheck_reachability_and_preserve_shutdown_archives() -> Result<()> {
         let archive = crate::archive_repo::tests::TestArchiveRepo::new().await?;
         let repo = Arc::new(ArchiveRepo::new(archive.path()).await?);
-        let root = Url::parse("https://example.invalid/root")?;
+        let root = Url::parse("https://other.invalid/root")?;
+        let via = root.join("via")?;
         let child = Url::parse("https://example.invalid/child")?;
-        let (_, receiver) = mpsc::unbounded_channel();
-        let mut scheduler = Scheduler::new(
-            CancellationToken::new(),
-            receiver,
-            repo.registry.backend_for_kind("etherpad")?,
-            repo.clone(),
-            example_platform()?,
-        );
-        let (platforms, _work) = test_platforms(scheduler.graph.clone());
-        let graph = LinkStore::new([root.clone()].into(), Default::default(), platforms)?;
+        let (mut scheduler, platforms) = test_scheduler(repo.clone())?;
+        let graph = LinkStore::new(
+            [root.clone()].into(),
+            [
+                (root.clone(), [via.clone()].into()),
+                (via, [child.clone()].into()),
+            ]
+            .into(),
+            platforms,
+        )?;
         let path = scheduler.platform.archive_path(&child)?;
         repo.write_document(
             &path,
@@ -934,24 +893,29 @@ replacement = '${pad}.md'";
         .await?;
         // A query prevents the default naming rule from matching. The next job still runs.
         let invalid = Url::parse("https://example.invalid/child?edit")?;
-        scheduler.process_workload(Workload::Add(invalid)).await?;
-        assert!(scheduler.heap.is_empty());
         scheduler
-            .process_workload(Workload::Add(child.clone()))
+            .process_workload(Workload::Add(invalid, 1))
             .await?;
-        assert_eq!(scheduler.heap.len(), 1);
+        assert!(scheduler.jobs.is_empty());
+        let mut job = scheduler.next_job().await?.unwrap();
+        assert_eq!(job.depth, 2);
+        job.reschedule(&scheduler.backoff.policy)?;
+        scheduler.queue(job);
+
+        let readded = time::Instant::now();
+        graph.update_document_links(&root, &[])?;
         graph.update_document_links(&root, std::slice::from_ref(&child))?;
-        scheduler
-            .process_workload(Workload::Remove(child.clone()))
-            .await?;
+        let job = scheduler.next_job().await?.unwrap();
         assert!(
             archive.path().join(&path).exists(),
             "re-added link must survive"
         );
+        assert_eq!(job.depth, 1);
+        assert_eq!(readded.elapsed(), Duration::from_secs(1));
+        assert!(scheduler.deadlines.is_empty());
         graph.update_document_links(&root, &[])?;
-        scheduler
-            .process_workload(Workload::Remove(child.clone()))
-            .await?;
+        let removal = scheduler.work_receiver.try_recv()?;
+        scheduler.process_workload(removal).await?;
         assert!(!archive.path().join(&path).exists());
         let remote_files = std::process::Command::new("git")
             .arg("-C")
@@ -1023,7 +987,10 @@ archive_root = "default"
             Arc::default(),
         )?;
         assert!(platform.work_sender.is_none());
-        platform.send_workload(Workload::Add(Url::parse("https://example.invalid/p/pad")?));
+        platform.send_workload(Workload::Add(
+            Url::parse("https://example.invalid/p/pad")?,
+            0,
+        ));
         Ok(())
     }
 
@@ -1078,54 +1045,55 @@ archive_root = "default"
     }
 
     #[tokio::test(start_paused = true)]
-    async fn first_fetch_is_prompt_and_new_root_links_shorten_deadlines() -> Result<()> {
-        let root_dir = tempfile::tempdir()?;
-        let repo = Arc::new(ArchiveRepo {
-            repo: tokio::sync::RwLock::new(crate::git_repo::GitRepo::new(root_dir.path())?),
-            registry: Arc::default(),
-        });
-        let (_, receiver) = mpsc::unbounded_channel();
-        let mut scheduler = Scheduler::new(
-            CancellationToken::new(),
-            receiver,
-            repo.registry.backend_for_kind("etherpad")?,
-            repo,
-            example_platform()?,
-        );
-        let root = Url::parse("https://example.invalid/root")?;
-        let depth_one_pad = Url::parse("https://example.invalid/depth-one")?;
+    async fn depth_changes_keep_first_fetch_prompt_and_adjust_only_from_last_check() -> Result<()> {
+        let archive = crate::archive_repo::tests::TestArchiveRepo::new().await?;
+        let repo = Arc::new(ArchiveRepo::new(archive.path()).await?);
+        let (mut scheduler, platforms) = test_scheduler(repo)?;
+        let root = Url::parse("https://other.invalid/root")?;
+        let via = root.join("via")?;
         let pad = Url::parse("https://example.invalid/pad")?;
-        let (platforms, _work) = test_platforms(scheduler.graph.clone());
-        let graph = LinkStore::new([root.clone()].into(), Default::default(), platforms)?;
-        graph.update_document_links(&root, std::slice::from_ref(&depth_one_pad))?;
-        graph.update_document_links(&depth_one_pad, std::slice::from_ref(&pad))?;
+        let graph = LinkStore::new(
+            [root.clone()].into(),
+            [
+                (root.clone(), [pad.clone(), via.clone()].into()),
+                (via.clone(), [pad.clone()].into()),
+            ]
+            .into(),
+            platforms,
+        )?;
         let started = time::Instant::now();
-        scheduler.heap.push(FetchJob {
-            url: pad.clone(),
-            scheduled_time: started + Duration::from_secs(1),
-            interval: POLL_INTERVAL,
-            last_change: SystemTime::now() - Duration::from_secs(86400),
-            last_check: started,
-            checked_at: SystemTime::now(),
-            initial_fetch: true,
-        });
+        graph.update_document_links(&root, std::slice::from_ref(&via))?;
         let mut job = scheduler.next_job().await?.unwrap();
         assert_eq!(started.elapsed(), Duration::from_secs(1));
-        job.last_check = time::Instant::now();
-        job.reschedule(2, &scheduler.backoff.policy)?;
-        assert!(job.interval > Duration::from_secs(120));
-        scheduler.heap.push(job);
+        assert_eq!(job.depth, 2);
+
         // A shorter path must wake an already waiting scheduler without an Add.
         let checked = time::Instant::now();
+        job.last_check = checked;
+        job.reschedule(&scheduler.backoff.policy)?;
+        scheduler.queue(job);
+        scheduler.backoff.record(Some(FailureScope::Platform));
         let promote = async {
-            time::sleep(Duration::from_secs(10)).await;
-            graph.update_document_links(&root, &[depth_one_pad, pad.clone()])
+            time::sleep(Duration::from_secs(5)).await;
+            graph.update_document_links(&root, &[via.clone(), pad.clone()])
         };
         let (job, update) = tokio::join!(scheduler.next_job(), promote);
         update?;
-        let job = job?.unwrap();
+        let mut job = job?.unwrap();
         assert_eq!(job.url, pad);
         assert_eq!(checked.elapsed(), Duration::from_secs(120));
+
+        // A change queued while the job is in flight must survive its reinsertion.
+        graph.update_document_links(&root, &[via])?;
+        let checked = time::Instant::now();
+        job.last_check = checked;
+        job.reschedule(&scheduler.backoff.policy)?;
+        scheduler.queue(job);
+        time::advance(Duration::from_secs(120)).await;
+        let job = scheduler.next_job().await?.unwrap();
+        assert_eq!(job.depth, 2);
+        assert_eq!(checked.elapsed(), Duration::from_secs(300));
+        assert!(scheduler.deadlines.is_empty());
         Ok(())
     }
 
@@ -1173,7 +1141,8 @@ archive_root = "default"
         let removed = Url::parse("https://example.invalid/removed")?;
         let remaining = Url::parse("https://example.invalid/remaining")?;
         for url in [&removed, &remaining] {
-            scheduler.heap.push(FetchJob {
+            scheduler.queue(FetchJob {
+                depth: 1,
                 url: url.clone(),
                 scheduled_time: time::Instant::now(),
                 interval: POLL_INTERVAL,
@@ -1193,9 +1162,9 @@ archive_root = "default"
             .ok_or_else(|| anyhow!("missing job"))?;
         assert_eq!(job.url, remaining);
         assert_eq!(started.elapsed(), Duration::from_secs(20));
-        assert!(scheduler.heap.is_empty());
+        assert!(scheduler.jobs.is_empty());
 
-        sender.send(Workload::Add(Url::parse("https://example.invalid/new")?))?;
+        sender.send(Workload::Add(Url::parse("https://example.invalid/new")?, 0))?;
         token.cancel();
         assert!(scheduler.next_job().await?.is_none());
         Ok(())
@@ -1218,7 +1187,7 @@ archive_root = "default"
             repo,
             example_platform()?,
         );
-        sender.send(Workload::Add(Url::parse("https://example.invalid/pad")?))?;
+        sender.send(Workload::Add(Url::parse("https://example.invalid/pad")?, 0))?;
         scheduler.graph.ready.cancel();
         supervisor.handle().spawn(scheduler.run())?;
         let error = supervisor.run().await.expect_err("scheduling must fail");

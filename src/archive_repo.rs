@@ -590,7 +590,6 @@ archive_root = "disabled"
             .platform_for_url(&url)?
             .context("disabled platform must still match")?;
         assert!(!platform.enabled);
-        platforms.add_monitored_url(&url);
         let (metadata, links) = repo.read_document(&platforms, "disabled/pad.md").await?;
         assert_eq!(metadata.url, url);
         assert_eq!(
