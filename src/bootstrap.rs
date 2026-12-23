@@ -3,22 +3,21 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::archive::Archive;
 use crate::archive_repo::ArchiveRepo;
-use crate::link_store::LinkStore;
 use crate::platform::Platforms;
 use crate::supervisor::SupervisorHandle;
-
-pub struct PadSync {
-    _repo: Arc<ArchiveRepo>,
-    _link_store: Arc<LinkStore>,
-}
 
 pub async fn bootstrap(
     supervisor: SupervisorHandle,
     root_dir: impl AsRef<Path>,
-) -> Result<PadSync> {
-    let repo = Arc::new(ArchiveRepo::new(root_dir).await?);
-    let platforms = Platforms::new(&supervisor, &repo, repo.load_platforms().await?)?;
+) -> Result<Arc<Archive>> {
+    let mut repo = ArchiveRepo::new(root_dir).await?;
+    let (platforms, schedulers) = Platforms::new(
+        supervisor.token(),
+        &repo.registry,
+        repo.load_platforms().await?,
+    )?;
     let root_urls = repo
         .load_roots()
         .await?
@@ -52,36 +51,35 @@ pub async fn bootstrap(
             }
         }
     }
-    repo.migrate_archives(moves, aliases).await?;
-    let link_store = LinkStore::new(root_urls, outgoing, platforms.clone())?;
-    repo.write_unmatched(platforms.unmatched_report(&link_store)?)
-        .await?;
+    if !supervisor.token().is_cancelled() {
+        repo.migrate_archives(moves, aliases).await?;
+    }
+    let archive = Arc::new(Archive::new(repo, platforms, root_urls, outgoing).await?);
+    if supervisor.token().is_cancelled() {
+        return Ok(archive);
+    }
+    for scheduler in schedulers {
+        supervisor.spawn(scheduler.run(archive.clone()))?;
+    }
     supervisor.spawn({
-        let repo = repo.clone();
-        let graph = link_store.clone();
-        let platforms = platforms.clone();
+        let archive = archive.clone();
         let token = supervisor.token().clone();
         async move {
             // Only cancel the wait. Let any in-flight Git write finish.
             while token
                 .run_until_cancelled(async {
-                    graph.report_dirty.notified().await;
+                    archive.report_dirty.notified().await;
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 })
                 .await
                 .is_some()
             {
-                repo.write_unmatched(platforms.unmatched_report(&graph)?)
-                    .await?;
+                archive.write_report().await?;
             }
             Ok(())
         }
     })?;
-    platforms.graph.ready.cancel();
-    Ok(PadSync {
-        _repo: repo,
-        _link_store: link_store,
-    })
+    Ok(archive)
 }
 
 #[cfg(test)]
@@ -117,11 +115,11 @@ mod tests {
         let a = Url::parse("https://a.invalid/a")?;
         let b = Url::parse("https://a.invalid/b")?;
         service
-            ._link_store
-            .update_document_links(&root, &[Url::parse("https://gone.invalid")?])?;
+            .update_document_links(&root, &[Url::parse("https://gone.invalid")?])
+            .await?;
         service
-            ._link_store
-            .update_document_links(&root, &[b, a.clone(), a])?;
+            .update_document_links(&root, &[b, a.clone(), a])
+            .await?;
         let token = supervisor.handle().token().clone();
         let observe = async {
             let result = timeout(Duration::from_secs(10), async {
@@ -155,7 +153,7 @@ mod tests {
 
     #[tokio::test]
     async fn roots_frontmatter_and_discovered_aliases_share_graph_nodes() -> Result<()> {
-        let archive = TestArchiveRepo::new().await?;
+        let mut archive = TestArchiveRepo::new().await?;
         tokio::fs::write(
             archive.path().join("platforms.toml"),
             r#"
@@ -197,15 +195,18 @@ url = 'https://pads.invalid/p/root/export/etherpad'
             .await?;
         let supervisor = Supervisor::default();
         let service = bootstrap(supervisor.handle(), archive.path()).await?;
-        let depths = service._link_store.depths()?;
+        let depths = service.monitored().await;
         let root = Url::parse("https://pads.invalid/p/root")?;
         assert_eq!(depths.len(), 2);
-        assert_eq!(depths[&root], 0);
-        assert_eq!(depths[&Url::parse("https://pads.invalid/p/child")?], 1);
+        assert_eq!(depths[&root].depth, 0);
+        assert_eq!(
+            depths[&Url::parse("https://pads.invalid/p/child")?].depth,
+            1
+        );
         service
-            ._link_store
-            .update_document_links(&root, &[Url::parse("https://pads.invalid/p/child?edit")?])?;
-        assert!(Arc::ptr_eq(&depths, &service._link_store.depths()?));
+            .update_document_links(&root, &[Url::parse("https://pads.invalid/p/child?edit")?])
+            .await?;
+        assert_eq!(depths, service.monitored().await);
         assert!(
             archive.path().join("pads/legacy.md").exists(),
             "disabled platform"
@@ -218,7 +219,7 @@ url = 'https://pads.invalid/p/root/export/etherpad'
         use crate::archive_repo::tests::commit_count;
         use crate::archive_repo::tests::sample_frontmatter;
         use tokio::fs;
-        let archive = TestArchiveRepo::new().await?;
+        let mut archive = TestArchiveRepo::new().await?;
         fs::write(
             archive.path().join("platforms.toml"),
             r#"
@@ -235,7 +236,7 @@ replacement = 'new/${pad}.md'
         .await?;
         fs::write(
             archive.path().join("roots.toml"),
-            "[[roots]]\nurl = 'https://example.invalid/pad'\n",
+            "[[roots]]\nurl = 'https://example.invalid/pad'\n[[roots]]\nurl = 'https://example.invalid/other'\n",
         )
         .await?;
         // A legacy alias already at its configured path needs only a metadata edit.

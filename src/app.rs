@@ -46,9 +46,12 @@ pub async fn run() -> Result<()> {
         }
         Command::Serve { archive_repo } => {
             let supervisor = Supervisor::default();
-            let _x = bootstrap(supervisor.handle(), &archive_repo).await?;
-            supervisor.run().await?;
-            Ok(())
+            let handle = supervisor.handle();
+            supervisor.handle().spawn(async move {
+                bootstrap(handle, archive_repo).await?;
+                Ok(())
+            })?;
+            supervisor.run().await
         }
     }
 }

@@ -1,4 +1,5 @@
 pub mod app;
+pub mod archive;
 pub mod archive_repo;
 pub mod backends;
 pub mod bootstrap;

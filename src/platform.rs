@@ -1,7 +1,6 @@
-use crate::archive_repo::ArchiveRepo;
+use crate::archive::Archive;
 use crate::backends::{AnyPadBackend, BackendRegistry, FailureScope, PadBackend, failure_scope};
-use crate::link_store::{GraphChanges, LinkStore};
-use crate::supervisor::SupervisorHandle;
+use crate::link_store::{Graph, GraphChanges, Monitoring};
 use anyhow::{Result, anyhow};
 use futures::future::pending;
 use regex::RegexSet;
@@ -9,7 +8,7 @@ use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
 use tokio::{select, time};
@@ -99,6 +98,7 @@ pub struct PlatformsFile {
 #[derive(Debug, Clone)]
 pub struct FetchJob {
     url: Url,
+    generation: u64,
     depth: u32,
     scheduled_time: time::Instant,
     interval: Duration,
@@ -207,16 +207,10 @@ impl SchedulingPolicy {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct GraphContext {
-    pub store: OnceLock<Weak<LinkStore>>,
-    pub ready: CancellationToken,
-}
-type SharedGraph = Arc<GraphContext>;
-
-#[derive(Debug, Clone, Copy)]
-enum FetchOutcome {
-    Changed,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FetchOutcome {
+    Changed(SystemTime),
+    Stale,
     Unchanged,
     DocumentFailure,
     PlatformFailure,
@@ -257,10 +251,8 @@ pub struct Scheduler {
     deadlines: BTreeSet<(time::Instant, Url)>,
     work_receiver: mpsc::UnboundedReceiver<Workload>,
     backend: Arc<AnyPadBackend>,
-    repo: Arc<ArchiveRepo>,
     platform: PlatformInfo,
     backoff: PlatformBackoff,
-    graph: SharedGraph,
     started_at: SystemTime,
 }
 impl Scheduler {
@@ -268,7 +260,6 @@ impl Scheduler {
         token: CancellationToken,
         work_receiver: mpsc::UnboundedReceiver<Workload>,
         backend: Arc<AnyPadBackend>,
-        repo: Arc<ArchiveRepo>,
         platform: PlatformInfo,
     ) -> Self {
         Self {
@@ -277,34 +268,23 @@ impl Scheduler {
             deadlines: BTreeSet::new(),
             work_receiver,
             backend,
-            repo,
             platform,
             backoff: PlatformBackoff::default(),
-            graph: Arc::default(),
             started_at: SystemTime::now(),
         }
     }
-    pub async fn run(mut self) -> Result<()> {
-        select! {
-            biased;
-            _ = self.token.cancelled() => return Ok(()),
-            _ = self.graph.ready.cancelled() => {},
-        }
-        while let Some(mut job) = self.next_job().await? {
-            let Some(outcome) = self.fetch(&job).await? else {
+    pub async fn run(mut self, archive: Arc<Archive>) -> Result<()> {
+        while let Some(mut job) = self.next_job(&archive).await? {
+            let Some(outcome) = self.fetch(&job, &archive).await? else {
                 break;
             };
+            if outcome == FetchOutcome::Stale {
+                continue;
+            }
             job.last_check = time::Instant::now();
             job.checked_at = SystemTime::now();
-            if matches!(outcome, FetchOutcome::Changed) {
-                job.last_change = self
-                    .repo
-                    .repo
-                    .read()
-                    .await
-                    .last_change(self.platform.archive_path(&job.url)?)
-                    .await?
-                    .unwrap_or_else(SystemTime::now);
+            if let FetchOutcome::Changed(timestamp) = outcome {
+                job.last_change = timestamp;
             }
             job.reschedule(&self.backoff.policy)?;
             log::debug!(
@@ -318,7 +298,7 @@ impl Scheduler {
         }
         Ok(())
     }
-    async fn fetch(&mut self, job: &FetchJob) -> Result<Option<FetchOutcome>> {
+    async fn fetch(&mut self, job: &FetchJob, archive: &Archive) -> Result<Option<FetchOutcome>> {
         log::debug!("Run job: {:?}", job);
         let snapshot = self
             .token
@@ -330,27 +310,17 @@ impl Scheduler {
         Ok(Some(match snapshot {
             Ok((frontmatter, content)) => {
                 self.backoff.record(None);
-                let links = self.backend.parse_links(&job.url, &content);
-                let path = self.platform.archive_path(&job.url)?;
-                let written = match self.repo.write_document(path, frontmatter, &content).await {
-                    Ok(written) => written,
-                    Err(error) if error.is::<crate::archive_repo::ArchivePathCollision>() => {
-                        log::error!("Archive write skipped for {}: {error:#}", job.url);
+                let links = match self.backend.parse_links(&job.url, &content) {
+                    Ok(links) => links,
+                    Err(error) => {
+                        log::warn!("Link parsing failed for {}: {error:#}", job.url);
                         return Ok(Some(FetchOutcome::DocumentFailure));
                     }
-                    Err(error) => return Err(error),
                 };
-                if let Some(graph) = self.graph.store.get().and_then(Weak::upgrade)
-                    && let Err(error) =
-                        links.and_then(|links| graph.update_document_links(&job.url, &links))
-                {
-                    log::warn!("Graph update failed for {}: {error:#}", job.url);
-                }
-                if written {
-                    FetchOutcome::Changed
-                } else {
-                    FetchOutcome::Unchanged
-                }
+                let path = self.platform.archive_path(&job.url)?;
+                archive
+                    .apply(job.generation, &path, frontmatter, &content, &links)
+                    .await?
             }
             Err(error) => {
                 let scope = failure_scope(&error);
@@ -380,18 +350,15 @@ impl Scheduler {
         Some(job)
     }
 
-    async fn process_workload(&mut self, workload: Workload) -> Result<()> {
-        let archive_path = |url: &Url| match self.platform.archive_path(url) {
-            Ok(path) => Some(path),
-            Err(error) => {
-                log::warn!("Skipping {url}: cannot map archive path: {error:#}");
-                None
-            }
-        };
+    async fn process_workload(&mut self, workload: Workload, archive: &Archive) -> Result<()> {
         match workload {
-            Workload::Add(url, depth) => {
-                let Some(path) = archive_path(&url) else {
-                    return Ok(());
+            Workload::Add(url, Monitoring { depth, generation }) => {
+                let path = match self.platform.archive_path(&url) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        log::warn!("Skipping {url}: cannot map archive path: {error:#}");
+                        return Ok(());
+                    }
                 };
                 if self.jobs.contains_key(&url) {
                     return Ok(());
@@ -399,16 +366,10 @@ impl Scheduler {
                 let scheduled_time = time::Instant::now()
                     .checked_add(Duration::from_secs(1))
                     .ok_or_else(|| anyhow!("Unable to schedule {url}: clock range exceeded"))?;
-                let last_change = self
-                    .repo
-                    .repo
-                    .read()
-                    .await
-                    .last_change(path)
-                    .await?
-                    .unwrap_or(self.started_at);
+                let last_change = archive.last_change(&path).await?.unwrap_or(self.started_at);
                 self.queue(FetchJob {
                     url,
+                    generation,
                     depth,
                     scheduled_time,
                     interval: POLL_INTERVAL,
@@ -433,26 +394,12 @@ impl Scheduler {
                 }
             }
             Workload::Remove(url) => {
-                let Some(path) = archive_path(&url) else {
-                    return Ok(());
-                };
-                if self.token.is_cancelled() {
-                    return Ok(());
-                }
-                // A later Add starts a fresh job even if deletion is no longer safe.
-                self.unschedule(url.clone());
-                // A queued removal may predate a new incoming link. A dropped
-                // graph (including shutdown) is not evidence of unreachability.
-                if let Some(graph) = self.graph.store.get().and_then(Weak::upgrade)
-                    && graph.depth(&url)?.is_none()
-                {
-                    self.repo.delete_document(&path, &url).await?;
-                }
+                self.unschedule(url);
             }
         }
         Ok(())
     }
-    async fn next_job(&mut self) -> Result<Option<FetchJob>> {
+    async fn next_job(&mut self, archive: &Archive) -> Result<Option<FetchJob>> {
         loop {
             let next_job = async {
                 let Some((deadline, url)) = self.deadlines.first() else {
@@ -466,7 +413,7 @@ impl Scheduler {
                 biased;
                 _ = self.token.cancelled() => return Ok(None),
                 Some(workload) = self.work_receiver.recv() => {
-                    self.process_workload(workload).await?;
+                    self.process_workload(workload, archive).await?;
                 },
                 url = next_job => return Ok(self.unschedule(url)),
             }
@@ -483,37 +430,31 @@ pub struct Platform {
 }
 impl Platform {
     pub fn new(
-        supervisor: &SupervisorHandle,
-        repo: &Arc<ArchiveRepo>,
+        token: &CancellationToken,
         registry: &BackendRegistry,
         config: PlatformConfig,
-        graph: SharedGraph,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Option<Scheduler>)> {
         config.scheduling.validate()?;
         let backend = registry.backend_for_kind(&config.kind)?;
         let info = config.info.compile(&backend)?;
-        let work_sender = if config.enabled {
+        let (work_sender, scheduler) = if config.enabled {
             let (sender, receiver) = mpsc::unbounded_channel();
-            let mut scheduler = Scheduler::new(
-                supervisor.token().clone(),
-                receiver,
-                backend.clone(),
-                repo.clone(),
-                info.clone(),
-            );
+            let mut scheduler =
+                Scheduler::new(token.clone(), receiver, backend.clone(), info.clone());
             scheduler.backoff.policy = config.scheduling;
-            scheduler.graph = graph;
-            supervisor.spawn(scheduler.run())?;
-            Some(sender)
+            (Some(sender), Some(scheduler))
         } else {
-            None
+            (None, None)
         };
-        Ok(Platform {
-            backend,
-            info,
-            enabled: config.enabled,
-            work_sender,
-        })
+        Ok((
+            Platform {
+                backend,
+                info,
+                enabled: config.enabled,
+                work_sender,
+            },
+            scheduler,
+        ))
     }
     pub fn send_workload(&self, workload: Workload) {
         if let Some(sender) = &self.work_sender {
@@ -526,7 +467,7 @@ impl Platform {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Workload {
-    Add(Url, u32),
+    Add(Url, Monitoring),
     DepthChanged(Url, u32),
     Remove(Url),
 }
@@ -540,9 +481,9 @@ impl Workload {
 
 #[derive(Debug)]
 pub struct Platforms {
+    pub(crate) shutdown: CancellationToken,
     platforms: Arc<[Platform]>,
     regexes: RegexSet,
-    pub graph: SharedGraph,
 }
 impl DerefMut for Platforms {
     fn deref_mut(&mut self) -> &mut Self::Target {
@@ -557,31 +498,35 @@ impl Deref for Platforms {
 }
 impl Platforms {
     pub fn new(
-        supervisor: &SupervisorHandle,
-        repo: &Arc<ArchiveRepo>,
+        token: &CancellationToken,
+        registry: &BackendRegistry,
         platform_configs: Vec<PlatformConfig>,
-    ) -> Result<Arc<Self>> {
-        let registry = &repo.registry;
-        let graph: SharedGraph = Arc::default();
-        let platforms: Arc<[_]> = platform_configs
-            .into_iter()
-            .map(|config| Platform::new(supervisor, repo, registry, config, graph.clone()))
-            .collect::<Result<_>>()?;
+    ) -> Result<(Self, Vec<Scheduler>)> {
+        let mut platforms = Vec::new();
+        let mut schedulers = Vec::new();
+        for config in platform_configs {
+            let (platform, scheduler) = Platform::new(token, registry, config)?;
+            platforms.push(platform);
+            schedulers.extend(scheduler);
+        }
         let regexes = RegexSet::new(
             platforms
                 .iter()
                 .map(|platform| platform.info.mapping.selector()),
         )?;
-        Ok(Arc::new(Self {
-            platforms,
-            regexes,
-            graph,
-        }))
+        Ok((
+            Self {
+                shutdown: token.clone(),
+                platforms: platforms.into(),
+                regexes,
+            },
+            schedulers,
+        ))
     }
-    pub(crate) fn unmatched_report(&self, graph: &LinkStore) -> Result<String> {
+    pub(crate) fn unmatched_report(&self, graph: &Graph) -> String {
         use std::collections::BTreeMap;
         let mut hosts = BTreeMap::<String, Vec<Url>>::new();
-        for url in graph.depths()?.keys() {
+        for url in graph.monitored().keys() {
             if !self.regexes.is_match(url.as_str()) {
                 let host = url.host_str().unwrap_or("No host").to_owned();
                 hosts.entry(host).or_default().push(url.clone());
@@ -595,7 +540,7 @@ impl Platforms {
                 report.push_str(&format!("- <{url}>\n"));
             }
         }
-        Ok(report)
+        report
     }
 
     fn matching_platforms(&self, url: &Url) -> Result<Vec<&Platform>> {
@@ -622,7 +567,7 @@ impl Platforms {
         let url = workload.url();
         match self.matching_platforms(url)?.as_slice() {
             [] => {
-                if matches!(workload, Workload::Add(_, 0)) {
+                if matches!(workload, Workload::Add(_, Monitoring { depth: 0, .. })) {
                     log::warn!("Configured root {url} matches no platform");
                 } else {
                     log::debug!("URL {url} matches no platform");
@@ -631,7 +576,9 @@ impl Platforms {
             [platform] => {
                 if platform.enabled {
                     match &workload {
-                        Workload::Add(url, depth) => log::debug!("Add: {url} at depth {depth}"),
+                        Workload::Add(url, Monitoring { depth, .. }) => {
+                            log::debug!("Add: {url} at depth {depth}")
+                        }
                         Workload::DepthChanged(url, depth) => {
                             log::debug!("Depth changed: {url} to {depth}")
                         }
@@ -677,8 +624,8 @@ impl Platforms {
     }
 
     pub(crate) fn publish(&self, changes: GraphChanges) -> Result<()> {
-        for (url, depth) in changes.added {
-            self.dispatch(Workload::Add(url, depth))?;
+        for (url, monitoring) in changes.added {
+            self.dispatch(Workload::Add(url, monitoring))?;
         }
         for (url, depth) in changes.depth_changed {
             self.dispatch(Workload::DepthChanged(url, depth))?;
@@ -693,6 +640,11 @@ impl Platforms {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::archive_repo::{
+        ArchiveRepo, Frontmatter,
+        tests::{TestArchiveRepo, commit_count, git},
+    };
+    use std::path::Path;
 
     fn configured_platform(fields: &str) -> Result<PlatformInfo> {
         let config: PlatformConfig = toml::from_str(&format!(
@@ -783,56 +735,37 @@ replacement = '${pad}.md'";
         )
     }
 
-    fn example_platform() -> Result<PlatformInfo> {
-        test_platform(PlatformSettings {
-            name: "example".into(),
-            match_regex: Some(r"^https://example\.invalid/.*$".into()),
-            domain: None,
-            archive_root: "example".into(),
-            canonical_replacement: Some("$0".into()),
-            naming: None,
-        })
+    fn test_scheduler() -> Result<(Scheduler, Platforms)> {
+        let config = toml::from_str(
+            r#"
+name = "example"
+kind = "etherpad"
+match = '^https://example\.invalid/.*$'
+archive_root = "example"
+canonical_replacement = "$0"
+"#,
+        )?;
+        let (platforms, mut schedulers) = Platforms::new(
+            &CancellationToken::new(),
+            &BackendRegistry::default(),
+            vec![config],
+        )?;
+        Ok((schedulers.pop().unwrap(), platforms))
     }
 
-    fn test_platforms() -> Result<(Arc<Platforms>, mpsc::UnboundedReceiver<Workload>)> {
-        let (sender, receiver) = mpsc::unbounded_channel();
-        let info = example_platform()?;
-        let platforms = Arc::new(Platforms {
-            regexes: RegexSet::new([info.mapping.selector()])?,
-            platforms: [Platform {
-                backend: BackendRegistry::default().backend_for_kind("etherpad")?,
-                info,
-                enabled: true,
-                work_sender: Some(sender),
-            }]
-            .into(),
-            graph: Arc::default(),
-        });
-        Ok((platforms, receiver))
-    }
-
-    fn test_scheduler(repo: Arc<ArchiveRepo>) -> Result<(Scheduler, Arc<Platforms>)> {
-        let (platforms, receiver) = test_platforms()?;
-        let mut scheduler = Scheduler::new(
-            CancellationToken::new(),
-            receiver,
-            platforms[0].backend.clone(),
-            repo,
-            platforms[0].info.clone(),
-        );
-        scheduler.graph = platforms.graph.clone();
-        Ok((scheduler, platforms))
-    }
-
-    #[test]
-    fn graph_publishes_completed_membership_and_depth_changes_in_order() -> Result<()> {
+    #[tokio::test]
+    async fn graph_publishes_completed_membership_and_depth_changes_in_order() -> Result<()> {
         use futures::FutureExt;
-        let (platforms, mut work) = test_platforms()?;
+        let fixture = TestArchiveRepo::new().await?;
+        let (scheduler, platforms) = test_scheduler()?;
+        let mut work = scheduler.work_receiver;
         let root = Url::parse("https://example.invalid/root")?;
         let a = root.join("a")?;
         let b = root.join("b")?;
         let orphan = root.join("orphan")?;
-        let store = LinkStore::new(
+        let store = Archive::new(
+            ArchiveRepo::new(fixture.path()).await?,
+            platforms,
             [root.clone()].into(),
             [
                 (root.clone(), [b.clone(), a.clone()].into()),
@@ -840,22 +773,39 @@ replacement = '${pad}.md'";
                 (orphan.clone(), [orphan.clone()].into()),
             ]
             .into(),
-            platforms,
-        )?;
+        )
+        .await?;
         for (url, depth) in [(&a, 1), (&b, 1), (&root, 0)] {
-            assert_eq!(work.try_recv()?, Workload::Add(url.clone(), depth));
+            assert_eq!(
+                work.try_recv()?,
+                Workload::Add(
+                    url.clone(),
+                    Monitoring {
+                        depth,
+                        generation: 1
+                    }
+                )
+            );
         }
         assert_eq!(work.try_recv()?, Workload::Remove(orphan.clone()));
 
-        store.update_document_links(&root, &[a.clone(), b.clone(), a.clone()])?;
+        store
+            .update_document_links(&root, &[a.clone(), b.clone(), a.clone()])
+            .await?;
         assert!(work.is_empty());
-        store.update_document_links(&root, std::slice::from_ref(&a))?;
+        store
+            .update_document_links(&root, std::slice::from_ref(&a))
+            .await?;
         assert_eq!(work.try_recv()?, Workload::DepthChanged(b.clone(), 2));
         assert!(work.is_empty());
         assert!(store.report_dirty.notified().now_or_never().is_none());
 
-        store.update_document_links(&root, std::slice::from_ref(&orphan))?;
-        assert_eq!(work.try_recv()?, Workload::Add(orphan, 1));
+        store
+            .update_document_links(&root, std::slice::from_ref(&orphan))
+            .await?;
+        assert!(
+            matches!(work.try_recv()?, Workload::Add(url, Monitoring {depth: 1, ..}) if url == orphan)
+        );
         assert_eq!(work.try_recv()?, Workload::Remove(a));
         assert_eq!(work.try_recv()?, Workload::Remove(b));
         assert!(store.report_dirty.notified().now_or_never().is_some());
@@ -865,80 +815,111 @@ replacement = '${pad}.md'";
     }
 
     #[tokio::test(start_paused = true)]
-    async fn removals_recheck_reachability_and_preserve_shutdown_archives() -> Result<()> {
-        let archive = crate::archive_repo::tests::TestArchiveRepo::new().await?;
-        let repo = Arc::new(ArchiveRepo::new(archive.path()).await?);
-        let root = Url::parse("https://other.invalid/root")?;
-        let via = root.join("via")?;
-        let child = Url::parse("https://example.invalid/child")?;
-        let (mut scheduler, platforms) = test_scheduler(repo.clone())?;
-        let graph = LinkStore::new(
-            [root.clone()].into(),
-            [
-                (root.clone(), [via.clone()].into()),
-                (via, [child.clone()].into()),
-            ]
-            .into(),
-            platforms,
-        )?;
-        let path = scheduler.platform.archive_path(&child)?;
-        repo.write_document(
-            &path,
-            crate::archive_repo::Frontmatter {
-                url: child.clone(),
-                title: None,
-            },
-            "body",
-        )
-        .await?;
-        // A query prevents the default naming rule from matching. The next job still runs.
-        let invalid = Url::parse("https://example.invalid/child?edit")?;
-        scheduler
-            .process_workload(Workload::Add(invalid, 1))
+    async fn removal_is_pushed_before_rediscovery_and_late_results_are_discarded() -> Result<()> {
+        let fixture = TestArchiveRepo::new().await?;
+        let mut repo = ArchiveRepo::new(fixture.path()).await?;
+        let root = Url::parse("https://example.invalid/root")?;
+        let child = root.join("child")?;
+        let (mut scheduler, platforms) = test_scheduler()?;
+        let root_path = scheduler.platform.archive_path(&root)?;
+        let child_path = scheduler.platform.archive_path(&child)?;
+        let parent = Frontmatter {
+            url: root.clone(),
+            title: None,
+        };
+        let pad = Frontmatter {
+            url: child.clone(),
+            title: None,
+        };
+        repo.write_document(&child_path, pad.clone(), "original")
             .await?;
-        assert!(scheduler.jobs.is_empty());
-        let mut job = scheduler.next_job().await?.unwrap();
-        assert_eq!(job.depth, 2);
-        job.reschedule(&scheduler.backoff.policy)?;
-        scheduler.queue(job);
-
-        let readded = time::Instant::now();
-        graph.update_document_links(&root, &[])?;
-        graph.update_document_links(&root, std::slice::from_ref(&child))?;
-        let job = scheduler.next_job().await?.unwrap();
-        assert!(
-            archive.path().join(&path).exists(),
-            "re-added link must survive"
-        );
-        assert_eq!(job.depth, 1);
-        assert_eq!(readded.elapsed(), Duration::from_secs(1));
-        assert!(scheduler.deadlines.is_empty());
-        graph.update_document_links(&root, &[])?;
-        let removal = scheduler.work_receiver.try_recv()?;
-        scheduler.process_workload(removal).await?;
-        assert!(!archive.path().join(&path).exists());
-        let remote_files = std::process::Command::new("git")
-            .arg("-C")
-            .arg(archive.remote())
-            .args(["ls-tree", "-r", "--name-only", "main"])
-            .output()?;
-        assert!(remote_files.status.success());
-        assert!(!String::from_utf8(remote_files.stdout)?.contains("child.md"));
-        repo.write_document(
-            &path,
-            crate::archive_repo::Frontmatter {
-                url: child.clone(),
-                title: None,
-            },
-            "body",
+        let archive = Archive::new(
+            repo,
+            platforms,
+            [root.clone()].into(),
+            // The unmappable query URL should not prevent the next job.
+            [(
+                root.clone(),
+                [child.clone(), root.join("child?edit")?].into(),
+            )]
+            .into(),
         )
         .await?;
-        scheduler.token.cancel();
-        scheduler.process_workload(Workload::Remove(child)).await?;
-        assert!(
-            archive.path().join(path).exists(),
-            "shutdown must preserve archives"
+        let old = scheduler.next_job(&archive).await?.unwrap();
+        assert_eq!(old.url, child);
+        let before = commit_count(fixture.remote(), "main");
+        // FIFO acquisition: unlink, rediscover, then finish the old child fetch.
+        let (removed, added, stale) = tokio::join!(biased;
+            archive.apply(1, &root_path, parent.clone(), "gone", &[]),
+            archive.apply(1, &root_path, parent, child.as_str(), std::slice::from_ref(&child)),
+            archive.apply(old.generation, &child_path, pad.clone(), "stale", std::slice::from_ref(&root)),
         );
+        assert!(matches!(removed?, FetchOutcome::Changed(_)));
+        assert!(matches!(added?, FetchOutcome::Changed(_)));
+        assert_eq!(stale?, FetchOutcome::Stale);
+        assert!(!fixture.path().join(&child_path).exists());
+        assert_eq!(commit_count(fixture.remote(), "main"), before + 3);
+        let log = git(fixture.remote(), &["log", "-3", "--format=%s", "main"]);
+        assert_eq!(
+            String::from_utf8(log.stdout)?,
+            format!(
+                "archive update: {root}\narchive delete: example/child.md\narchive update: {root}\n"
+            )
+        );
+
+        scheduler.unschedule(root.clone());
+        let readded = time::Instant::now();
+        let fresh = scheduler.next_job(&archive).await?.unwrap();
+        assert_eq!(fresh.url, child);
+        assert_ne!(fresh.generation, old.generation);
+        assert_eq!(readded.elapsed(), Duration::from_secs(1));
+        assert!(matches!(
+            archive
+                .apply(fresh.generation, &child_path, pad, "fresh", &[])
+                .await?,
+            FetchOutcome::Changed(_)
+        ));
+        // Shutdown arrived while pushing a root update that unlinks the child.
+        scheduler.token.cancel();
+        archive.update_document_links(&root, &[]).await?;
+        assert!(fixture.path().join(child_path).exists());
+        assert!(scheduler.work_receiver.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejected_push_stops_queued_snapshots_and_reports_before_unlock() -> Result<()> {
+        let fixture = TestArchiveRepo::new().await?;
+        let (mut scheduler, platforms) = test_scheduler()?;
+        let a = Url::parse("https://example.invalid/a")?;
+        let b = a.join("b")?;
+        let archive = Archive::new(
+            ArchiveRepo::new(fixture.path()).await?,
+            platforms,
+            [a.clone(), b.clone()].into(),
+            HashMap::new(),
+        )
+        .await?;
+        scheduler.work_receiver.try_recv()?;
+        scheduler.work_receiver.try_recv()?;
+        let links = [a.join("new")?];
+        let before = commit_count(fixture.remote(), "main");
+        git(
+            fixture.path(),
+            &["remote", "set-url", "--push", "origin", "missing.git"],
+        );
+        let (failed, queued, report) = tokio::join!(biased;
+            archive.apply(1, Path::new("example/a.md"), Frontmatter { url: a, title: None }, "first", &links),
+            archive.apply(1, Path::new("example/b.md"), Frontmatter { url: b, title: None }, "queued", &[]),
+            archive.write_report(),
+        );
+        assert!(failed.unwrap_err().to_string().contains("git push"));
+        assert!(queued.unwrap_err().to_string().contains("archive stopped"));
+        assert!(report.unwrap_err().to_string().contains("archive stopped"));
+        assert!(!fixture.path().join("example/b.md").exists());
+        assert!(scheduler.work_receiver.is_empty());
+        assert_eq!(commit_count(fixture.remote(), "main"), before);
+        assert_eq!(commit_count(fixture.path(), "HEAD"), before + 1);
         Ok(())
     }
 
@@ -973,24 +954,13 @@ archive_root = "default"
                 .ok_or_else(|| anyhow!("missing default config"))?
                 .enabled
         );
-        let root = tempfile::tempdir()?;
-        let repo = Arc::new(ArchiveRepo {
-            repo: tokio::sync::RwLock::new(crate::git_repo::GitRepo::new(root.path())?),
-            registry: Arc::default(),
-        });
-        let supervisor = crate::supervisor::Supervisor::default();
-        let platform = Platform::new(
-            &supervisor.handle(),
-            &repo,
-            &repo.registry,
+        let (platform, scheduler) = Platform::new(
+            &CancellationToken::new(),
+            &BackendRegistry::default(),
             disabled,
-            Arc::default(),
         )?;
         assert!(platform.work_sender.is_none());
-        platform.send_workload(Workload::Add(
-            Url::parse("https://example.invalid/p/pad")?,
-            0,
-        ));
+        assert!(scheduler.is_none());
         Ok(())
     }
 
@@ -1046,24 +1016,28 @@ archive_root = "default"
 
     #[tokio::test(start_paused = true)]
     async fn depth_changes_keep_first_fetch_prompt_and_adjust_only_from_last_check() -> Result<()> {
-        let archive = crate::archive_repo::tests::TestArchiveRepo::new().await?;
-        let repo = Arc::new(ArchiveRepo::new(archive.path()).await?);
-        let (mut scheduler, platforms) = test_scheduler(repo)?;
+        let archive = TestArchiveRepo::new().await?;
+        let repo = ArchiveRepo::new(archive.path()).await?;
+        let (mut scheduler, platforms) = test_scheduler()?;
         let root = Url::parse("https://other.invalid/root")?;
         let via = root.join("via")?;
         let pad = Url::parse("https://example.invalid/pad")?;
-        let graph = LinkStore::new(
+        let graph = Archive::new(
+            repo,
+            platforms,
             [root.clone()].into(),
             [
                 (root.clone(), [pad.clone(), via.clone()].into()),
                 (via.clone(), [pad.clone()].into()),
             ]
             .into(),
-            platforms,
-        )?;
+        )
+        .await?;
         let started = time::Instant::now();
-        graph.update_document_links(&root, std::slice::from_ref(&via))?;
-        let mut job = scheduler.next_job().await?.unwrap();
+        graph
+            .update_document_links(&root, std::slice::from_ref(&via))
+            .await?;
+        let mut job = scheduler.next_job(&graph).await?.unwrap();
         assert_eq!(started.elapsed(), Duration::from_secs(1));
         assert_eq!(job.depth, 2);
 
@@ -1075,22 +1049,24 @@ archive_root = "default"
         scheduler.backoff.record(Some(FailureScope::Platform));
         let promote = async {
             time::sleep(Duration::from_secs(5)).await;
-            graph.update_document_links(&root, &[via.clone(), pad.clone()])
+            graph
+                .update_document_links(&root, &[via.clone(), pad.clone()])
+                .await
         };
-        let (job, update) = tokio::join!(scheduler.next_job(), promote);
+        let (job, update) = tokio::join!(scheduler.next_job(&graph), promote);
         update?;
         let mut job = job?.unwrap();
         assert_eq!(job.url, pad);
         assert_eq!(checked.elapsed(), Duration::from_secs(120));
 
         // A change queued while the job is in flight must survive its reinsertion.
-        graph.update_document_links(&root, &[via])?;
+        graph.update_document_links(&root, &[via]).await?;
         let checked = time::Instant::now();
         job.last_check = checked;
         job.reschedule(&scheduler.backoff.policy)?;
         scheduler.queue(job);
         time::advance(Duration::from_secs(120)).await;
-        let job = scheduler.next_job().await?.unwrap();
+        let job = scheduler.next_job(&graph).await?.unwrap();
         assert_eq!(job.depth, 2);
         assert_eq!(checked.elapsed(), Duration::from_secs(300));
         assert!(scheduler.deadlines.is_empty());
@@ -1124,25 +1100,22 @@ archive_root = "default"
 
     #[tokio::test(start_paused = true)]
     async fn platform_backoff_gates_all_jobs_and_accepts_removals() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let repo = Arc::new(ArchiveRepo {
-            repo: tokio::sync::RwLock::new(crate::git_repo::GitRepo::new(root.path())?),
-            registry: Arc::default(),
-        });
-        let (sender, receiver) = mpsc::unbounded_channel();
-        let token = CancellationToken::new();
-        let mut scheduler = Scheduler::new(
-            token.clone(),
-            receiver,
-            repo.registry.backend_for_kind("etherpad")?,
-            repo,
-            example_platform()?,
-        );
+        let archive = TestArchiveRepo::new().await?;
+        let (mut scheduler, platforms) = test_scheduler()?;
+        let sender = platforms[0].work_sender.clone().unwrap();
+        let graph = Archive::new(
+            ArchiveRepo::new(archive.path()).await?,
+            platforms,
+            HashSet::new(),
+            HashMap::new(),
+        )
+        .await?;
         let removed = Url::parse("https://example.invalid/removed")?;
         let remaining = Url::parse("https://example.invalid/remaining")?;
         for url in [&removed, &remaining] {
             scheduler.queue(FetchJob {
                 depth: 1,
+                generation: 1,
                 url: url.clone(),
                 scheduled_time: time::Instant::now(),
                 interval: POLL_INTERVAL,
@@ -1157,39 +1130,41 @@ archive_root = "default"
         sender.send(Workload::Remove(removed))?;
         let started = time::Instant::now();
         let job = scheduler
-            .next_job()
+            .next_job(&graph)
             .await?
             .ok_or_else(|| anyhow!("missing job"))?;
         assert_eq!(job.url, remaining);
         assert_eq!(started.elapsed(), Duration::from_secs(20));
         assert!(scheduler.jobs.is_empty());
 
-        sender.send(Workload::Add(Url::parse("https://example.invalid/new")?, 0))?;
-        token.cancel();
-        assert!(scheduler.next_job().await?.is_none());
+        sender.send(Workload::Add(
+            Url::parse("https://example.invalid/new")?,
+            Monitoring {
+                depth: 0,
+                generation: 1,
+            },
+        ))?;
+        scheduler.token.cancel();
+        assert!(scheduler.next_job(&graph).await?.is_none());
         Ok(())
     }
 
     #[tokio::test]
     async fn scheduling_git_error_fails_supervision() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        // An existing directory without Git metadata makes last_change fail.
-        let repo = Arc::new(ArchiveRepo {
-            repo: tokio::sync::RwLock::new(crate::git_repo::GitRepo::new(root.path())?),
-            registry: Arc::default(),
-        });
+        let fixture = TestArchiveRepo::new().await?;
+        let (scheduler, platforms) = test_scheduler()?;
+        let archive = Archive::new(
+            ArchiveRepo::new(fixture.path()).await?,
+            platforms,
+            [Url::parse("https://example.invalid/pad")?].into(),
+            HashMap::new(),
+        )
+        .await?;
+        tokio::fs::rename(fixture.path().join(".git"), fixture.path().join("missing")).await?;
         let supervisor = crate::supervisor::Supervisor::default();
-        let (sender, receiver) = mpsc::unbounded_channel();
-        let scheduler = Scheduler::new(
-            supervisor.handle().token().clone(),
-            receiver,
-            repo.registry.backend_for_kind("etherpad")?,
-            repo,
-            example_platform()?,
-        );
-        sender.send(Workload::Add(Url::parse("https://example.invalid/pad")?, 0))?;
-        scheduler.graph.ready.cancel();
-        supervisor.handle().spawn(scheduler.run())?;
+        supervisor
+            .handle()
+            .spawn(scheduler.run(Arc::new(archive)))?;
         let error = supervisor.run().await.expect_err("scheduling must fail");
         assert!(format!("{error:#}").contains("git log"));
         Ok(())
