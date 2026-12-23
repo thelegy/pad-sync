@@ -1,4 +1,5 @@
 use anyhow::Result;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -23,41 +24,21 @@ pub async fn bootstrap(
         .await?
         .into_iter()
         .map(|root| platforms.canonicalize(&root.url))
-        .collect::<Result<Vec<_>>>()?;
-    let link_store = LinkStore::with_canonicalizer(
-        &root_urls,
-        {
-            let platforms = platforms.clone();
-            move |url| platforms.add_monitored_url(url)
-        },
-        {
-            let platforms = platforms.clone();
-            move |url| platforms.remove_monitored_url(url)
-        },
-        {
-            let platforms = platforms.clone();
-            move |url| platforms.canonicalize(url)
-        },
-    );
-    platforms
-        .graph
-        .store
-        .set(Arc::downgrade(&link_store))
-        .map_err(|_| anyhow::anyhow!("graph already initialized"))?;
-    let mut bootstrap_links = vec![];
+        .collect::<Result<HashSet<_>>>()?;
+    let mut outgoing = HashMap::new();
     let mut moves = std::collections::BTreeMap::new();
     let mut aliases = Vec::new();
     for (path, metadata, urls) in repo.read_documents(&platforms, "*.md").await? {
-        let link = link_store.get_link(&metadata.url)?;
+        let url = platforms.canonicalize(&metadata.url)?;
         if let Some(urls) = urls {
-            link.set_links(&urls)?;
-            if let Some(platform) = platforms.platform_for_url(&link.url)?
+            outgoing.insert(url.clone(), platforms.canonical_links(&url, &urls));
+            if let Some(platform) = platforms.platform_for_url(&url)?
                 && platform.enabled
             {
-                if metadata.url != link.url {
-                    aliases.push((path.clone(), link.url.clone()));
+                if metadata.url != url {
+                    aliases.push((path.clone(), url.clone()));
                 }
-                match platform.info.archive_path(&link.url) {
+                match platform.info.archive_path(&url) {
                     Ok(target) if target != path => {
                         anyhow::ensure!(
                             moves.insert(target.clone(), path).is_none(),
@@ -70,11 +51,9 @@ pub async fn bootstrap(
                 }
             }
         }
-        bootstrap_links.push(link);
     }
     repo.migrate_archives(moves, aliases).await?;
-    link_store.cleanup_non_reachable_links()?;
-    drop(bootstrap_links);
+    let link_store = LinkStore::new(root_urls, outgoing, platforms.clone())?;
     repo.write_unmatched(platforms.unmatched_report(&link_store)?)
         .await?;
     supervisor.spawn({
@@ -218,11 +197,15 @@ url = 'https://pads.invalid/p/root/export/etherpad'
             .await?;
         let supervisor = Supervisor::default();
         let service = bootstrap(supervisor.handle(), archive.path()).await?;
-        assert_eq!(service._link_store.roots.len(), 1);
-        let links = service._link_store.get_all_links()?;
-        assert_eq!(links.len(), 2);
-        assert!(links.contains_key(&Url::parse("https://pads.invalid/p/root")?));
-        assert!(links.contains_key(&Url::parse("https://pads.invalid/p/child")?));
+        let depths = service._link_store.depths()?;
+        let root = Url::parse("https://pads.invalid/p/root")?;
+        assert_eq!(depths.len(), 2);
+        assert_eq!(depths[&root], 0);
+        assert_eq!(depths[&Url::parse("https://pads.invalid/p/child")?], 1);
+        service
+            ._link_store
+            .update_document_links(&root, &[Url::parse("https://pads.invalid/p/child?edit")?])?;
+        assert!(Arc::ptr_eq(&depths, &service._link_store.depths()?));
         assert!(
             archive.path().join("pads/legacy.md").exists(),
             "disabled platform"

@@ -1,13 +1,13 @@
 use crate::archive_repo::ArchiveRepo;
 use crate::backends::{AnyPadBackend, BackendRegistry, FailureScope, PadBackend, failure_scope};
-use crate::link_store::LinkStore;
+use crate::link_store::{GraphChanges, LinkStore};
 use crate::supervisor::SupervisorHandle;
 use anyhow::{Result, anyhow};
 use futures::future::pending;
 use regex::RegexSet;
 use serde::Deserialize;
-use std::collections::BinaryHeap;
 use std::collections::binary_heap::PeekMut;
+use std::collections::{BinaryHeap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, Weak};
@@ -331,9 +331,9 @@ impl Scheduler {
                 .store
                 .get()
                 .and_then(Weak::upgrade)
-                .map(|graph| graph.depths())
+                .map(|graph| graph.depth(&job.url))
                 .transpose()?
-                .and_then(|depths| depths.get(&job.url).copied())
+                .flatten()
                 .unwrap_or_default();
             job.reschedule(depth, &self.backoff.policy)?;
             log::debug!(
@@ -367,17 +367,11 @@ impl Scheduler {
                     }
                     Err(error) => return Err(error),
                 };
-                if let Some(graph) = self.graph.store.get().and_then(Weak::upgrade) {
-                    let update = (|| -> Result<()> {
-                        let links = links?;
-                        graph.update_document_links(&job.url, &links)
-                    })();
-                    match update {
-                        Ok(()) => self.graph.changed.notify_waiters(),
-                        Err(error) => {
-                            log::warn!("Graph update failed for {}: {error:#}", job.url)
-                        }
-                    }
+                if let Some(graph) = self.graph.store.get().and_then(Weak::upgrade)
+                    && let Err(error) =
+                        links.and_then(|links| graph.update_document_links(&job.url, &links))
+                {
+                    log::warn!("Graph update failed for {}: {error:#}", job.url);
                 }
                 if written {
                     FetchOutcome::Changed
@@ -446,7 +440,7 @@ impl Scheduler {
                 // A queued removal may predate a new incoming link. A dropped
                 // graph (including shutdown) is not evidence of unreachability.
                 if let Some(graph) = self.graph.store.get().and_then(Weak::upgrade)
-                    && !graph.depths()?.contains_key(&url)
+                    && graph.depth(&url)?.is_none()
                 {
                     self.heap.retain(|x| x.url != url);
                     self.repo.delete_document(&path, &url).await?;
@@ -459,6 +453,8 @@ impl Scheduler {
     }
     async fn next_job(&mut self) -> Result<Option<FetchJob>> {
         loop {
+            // Register before reading depths so a change during rescheduling wakes us too.
+            let changed = self.graph.changed.notified();
             if let Some(graph) = self.graph.store.get().and_then(Weak::upgrade) {
                 let depths = graph.depths()?;
                 let jobs = std::mem::take(&mut self.heap);
@@ -492,7 +488,7 @@ impl Scheduler {
             select! {
                 biased;
                 _ = self.token.cancelled() => return Ok(None),
-                _ = self.graph.changed.notified() => {},
+                _ = changed => {},
                 Some(workload) = self.work_receiver.recv() => {
                     self.process_workload(workload).await?;
                 },
@@ -552,7 +548,7 @@ impl Platform {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Workload {
     Add(Url),
     Remove(Url),
@@ -631,10 +627,10 @@ impl Platforms {
     pub(crate) fn unmatched_report(&self, graph: &LinkStore) -> Result<String> {
         use std::collections::BTreeMap;
         let mut hosts = BTreeMap::<String, Vec<Url>>::new();
-        for url in graph.depths()?.into_keys() {
+        for url in graph.depths()?.keys() {
             if !self.regexes.is_match(url.as_str()) {
                 let host = url.host_str().unwrap_or("No host").to_owned();
-                hosts.entry(host).or_default().push(url);
+                hosts.entry(host).or_default().push(url.clone());
             }
         }
         let mut report = String::new();
@@ -672,12 +668,8 @@ impl Platforms {
         let url = workload.url();
         match self.matching_platforms(url)?.as_slice() {
             [] => {
-                if self
-                    .graph
-                    .store
-                    .get()
-                    .and_then(Weak::upgrade)
-                    .is_some_and(|store| store.roots.contains_key(url))
+                if let Some(store) = self.graph.store.get().and_then(Weak::upgrade)
+                    && store.depth(url)? == Some(0)
                 {
                     log::warn!("Configured root {url} matches no platform");
                 } else {
@@ -716,6 +708,31 @@ impl Platforms {
             None => Ok(url.clone()),
         }
     }
+    pub(crate) fn canonical_links(&self, source: &Url, urls: &[Url]) -> HashSet<Url> {
+        urls.iter()
+            .filter_map(|url| match self.canonicalize(url) {
+                Ok(canonical) => Some(canonical),
+                Err(error) => {
+                    log::warn!("Skipping outgoing link {url} from {source}: {error:#}");
+                    None
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn publish(&self, changes: GraphChanges) {
+        if !changes.membership_changed() && changes.depth_changed.is_empty() {
+            return;
+        }
+        for url in changes.added.keys() {
+            self.add_monitored_url(url);
+        }
+        for url in &changes.removed {
+            self.remove_monitored_url(url);
+        }
+        self.graph.changed.notify_waiters();
+    }
+
     pub fn add_monitored_url(&self, url: &Url) {
         if let Err(e) = self.work_sender.send(Workload::Add(url.clone())) {
             log::warn!("Failed to add monitored_url: {}", e);
@@ -834,13 +851,67 @@ replacement = '${pad}.md'";
         })
     }
 
+    fn test_platforms(graph: SharedGraph) -> (Arc<Platforms>, mpsc::UnboundedReceiver<Workload>) {
+        let (work_sender, receiver) = mpsc::unbounded_channel();
+        let platforms = Arc::new(Platforms {
+            platforms: Arc::default(),
+            regexes: RegexSet::empty(),
+            work_sender,
+            cancellation_token: CancellationToken::new(),
+            graph,
+        });
+        (platforms, receiver)
+    }
+
+    #[test]
+    fn graph_publishes_only_completed_membership_changes_in_order() -> Result<()> {
+        use futures::FutureExt;
+        let (platforms, mut work) = test_platforms(Arc::default());
+        let root = Url::parse("https://example.invalid/root")?;
+        let a = root.join("a")?;
+        let b = root.join("b")?;
+        let orphan = root.join("orphan")?;
+        let store = LinkStore::new(
+            [root.clone()].into(),
+            [
+                (root.clone(), [b.clone(), a.clone()].into()),
+                (a.clone(), [b.clone()].into()),
+                (orphan.clone(), [orphan.clone()].into()),
+            ]
+            .into(),
+            platforms.clone(),
+        )?;
+        for url in [&a, &b, &root] {
+            assert_eq!(work.try_recv()?, Workload::Add(url.clone()));
+        }
+        assert_eq!(work.try_recv()?, Workload::Remove(orphan.clone()));
+
+        let unchanged = platforms.graph.changed.notified();
+        store.update_document_links(&root, &[a.clone(), b.clone(), a.clone()])?;
+        assert!(unchanged.now_or_never().is_none());
+        store.update_document_links(&root, std::slice::from_ref(&a))?;
+        // Holding a scheduler's snapshot must not delay the next removals.
+        let snapshot = store.depths()?;
+        assert_eq!(snapshot[&b], 2);
+        assert!(work.is_empty());
+        assert!(store.report_dirty.notified().now_or_never().is_none());
+
+        store.update_document_links(&root, std::slice::from_ref(&orphan))?;
+        assert_eq!(work.try_recv()?, Workload::Add(orphan));
+        assert_eq!(work.try_recv()?, Workload::Remove(a));
+        assert_eq!(work.try_recv()?, Workload::Remove(b));
+        assert!(store.report_dirty.notified().now_or_never().is_some());
+        drop(store);
+        assert!(work.is_empty(), "shutdown must not publish removals");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn removals_recheck_reachability_and_preserve_shutdown_archives() -> Result<()> {
         let archive = crate::archive_repo::tests::TestArchiveRepo::new().await?;
         let repo = Arc::new(ArchiveRepo::new(archive.path()).await?);
         let root = Url::parse("https://example.invalid/root")?;
         let child = Url::parse("https://example.invalid/child")?;
-        let graph = LinkStore::new(std::slice::from_ref(&root), |_| {}, |_| {});
         let (_, receiver) = mpsc::unbounded_channel();
         let mut scheduler = Scheduler::new(
             CancellationToken::new(),
@@ -849,7 +920,8 @@ replacement = '${pad}.md'";
             repo.clone(),
             example_platform()?,
         );
-        scheduler.graph.store.set(Arc::downgrade(&graph)).unwrap();
+        let (platforms, _work) = test_platforms(scheduler.graph.clone());
+        let graph = LinkStore::new([root.clone()].into(), Default::default(), platforms)?;
         let path = scheduler.platform.archive_path(&child)?;
         repo.write_document(
             &path,
@@ -1023,10 +1095,10 @@ archive_root = "default"
         let root = Url::parse("https://example.invalid/root")?;
         let depth_one_pad = Url::parse("https://example.invalid/depth-one")?;
         let pad = Url::parse("https://example.invalid/pad")?;
-        let graph = LinkStore::new(std::slice::from_ref(&root), |_| {}, |_| {});
+        let (platforms, _work) = test_platforms(scheduler.graph.clone());
+        let graph = LinkStore::new([root.clone()].into(), Default::default(), platforms)?;
         graph.update_document_links(&root, std::slice::from_ref(&depth_one_pad))?;
         graph.update_document_links(&depth_one_pad, std::slice::from_ref(&pad))?;
-        scheduler.graph.store.set(Arc::downgrade(&graph)).unwrap();
         let started = time::Instant::now();
         scheduler.heap.push(FetchJob {
             url: pad.clone(),
@@ -1043,10 +1115,15 @@ archive_root = "default"
         job.reschedule(2, &scheduler.backoff.policy)?;
         assert!(job.interval > Duration::from_secs(120));
         scheduler.heap.push(job);
-        // A new direct root link promotes this pad into the recently changed depth-one tier.
-        graph.update_document_links(&root, &[depth_one_pad, pad.clone()])?;
+        // A shorter path must wake an already waiting scheduler without an Add.
         let checked = time::Instant::now();
-        let job = scheduler.next_job().await?.unwrap();
+        let promote = async {
+            time::sleep(Duration::from_secs(10)).await;
+            graph.update_document_links(&root, &[depth_one_pad, pad.clone()])
+        };
+        let (job, update) = tokio::join!(scheduler.next_job(), promote);
+        update?;
+        let job = job?.unwrap();
         assert_eq!(job.url, pad);
         assert_eq!(checked.elapsed(), Duration::from_secs(120));
         Ok(())
