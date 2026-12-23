@@ -16,9 +16,10 @@ Use `pad-sync serve .` to select the current directory.
 `app::run` creates a `Supervisor` and calls `bootstrap` before running supervised
 tasks. Bootstrap opens the archive repository, fetches and hard-resets it to upstream,
 loads roots and platform configuration, and creates the platform schedulers and
-workload router. It seeds `LinkStore` from roots and archived Markdown links, then
-cleans up unreachable links, including disconnected cycles. A shared readiness signal
-keeps schedulers from processing work until graph loading and cleanup finish.
+workload router. Bootstrap canonicalizes roots and loads all archived links before
+the first traversal. Reachable URLs enter monitoring. Enabled platforms receive
+removals for unreachable archives, including disconnected cycles. Schedulers
+wait for the startup report and graph to be ready before processing these messages.
 
 The supervisor runs the router and schedulers as async tasks with a shared cancellation
 token. Ctrl+C or cancellation requests shutdown; a task error or panic also stops the
@@ -27,15 +28,15 @@ aborting them. Restarting the process is the external supervisor's responsibilit
 
 ## Runtime pipeline
 
-`LinkStore` owns the document graph: roots and outgoing links keep document nodes
-alive. Updating a document replaces its outgoing links while reusing existing nodes.
-Callbacks report changes to the monitored URL set: creating a node adds its URL;
-dropping a node removes it. Replacing an edge does not itself emit a callback, and a
-URL retained through another incoming link stays monitored. Reachability cleanup
-breaks disconnected cycles so their nodes can be dropped too.
+`Graph` stores roots, outgoing URL sets and shortest depths. When a document's
+canonical link set changes, one breadth-first traversal from all roots finds
+added URLs, removed URLs and new depths for retained URLs. Shared links stay
+monitored while reachable. Removed documents lose their outgoing links so
+rediscovery starts from a leaf.
 
-1. Bootstrap wires the graph's monitoring callbacks to `Platforms`, which sends URL
-   additions and removals through an unbounded workload channel to its supervised
+1. `LinkStore` holds the graph lock through each update and publication.
+   After the update, `Platforms` queues additions then removals, each in URL
+   order, through an unbounded workload channel to its supervised
    router. The router matches each URL against platform regexes and forwards it to
    that platform's unbounded workload channel. The router skips URLs without exactly
    one match. It warns for unmatched roots and ambiguous matches. Unmatched external
@@ -48,12 +49,11 @@ breaks disconnected cycles so their nodes can be dropped too.
    at a time by directly calling its backend.
 3. On a successful fetch, the scheduler parses outgoing links and calls
    `ArchiveRepo::write_document` directly. It then updates `LinkStore` directly,
-   including when the archived content was unchanged. Changes to monitored URLs
-   trigger workload callbacks; a successful graph update wakes schedulers to recompute
-   depth-based deadlines.
+   including when the archived content was unchanged. Changes to reachability or
+   depth wake schedulers to recompute deadlines from an immutable depth snapshot.
    Graph-update failures are logged; retrieval failures preserve prior links and content.
-4. Bootstrap excludes `unmatched.md` from discovery and rebuilds it after cleanup.
-   A supervised task batches graph updates for two seconds, then regenerates the
+4. Bootstrap excludes `unmatched.md` from discovery and rebuilds it from the initial graph.
+   A supervised task batches membership changes for two seconds, then regenerates the
    report from reachable URLs. Only changed reports get a separate commit and push.
    Startup reconciles any updates still pending at shutdown.
 5. `ArchiveRepo` holds a shared `RwLock<GitRepo>`. Its write lock covers content
@@ -90,8 +90,8 @@ Workload channels are unbounded and do not provide queue-capacity backpressure.
 - `src/url_mapping.rs`: validated regex rewrites and readable path escaping.
 - `src/platform.rs`: platform configuration and URL matching, workload routing,
   per-platform schedulers, archive path mapping, and scheduling/backoff policy.
-- `src/link_store.rs`: in-memory links, reachability, shortest root depths, and
-  monitoring callbacks.
+- `src/link_store.rs`: URL graph, reachability and depth changes, and synchronized
+  updates.
 - `src/archive_repo.rs`: archive configuration, frontmatter, document reads/writes,
   and the shared repository lock.
 - `src/git_repo.rs`: filesystem and Git operations, including upstream reset and
@@ -135,14 +135,10 @@ The scheduler waits until both the document deadline and platform cooldown permi
 fetch. Deadlines use monotonic time; age uses wall time for comparison with Git.
 Only pending deadlines and platform failure state are ephemeral.
 
-Successful fetches parse outgoing links into `LinkStore`, including unchanged fetches.
-New links are scheduled, removed links stop being monitored when unreachable, and
-shortest depths are recomputed across all roots. Graph updates wake platform schedulers
-to adjust queued deadlines. Failed retrievals preserve the previous outgoing links.
-Unreachable archives are deleted, committed, and pushed by their platform scheduler.
-Queued removals recheck root reachability; disabled platforms and shutdown preserve
-archives. Schedulers wait for startup graph loading and cycle cleanup to finish, so
-startup orphans and disconnected cycles are removed too.
+Failed retrievals preserve the previous outgoing links. Unchanged link sets skip
+traversal and notifications. For queued removals the platform scheduler rechecks
+reachability before deleting, committing and pushing. Disabled platforms and
+shutdown preserve archives.
 
 Each platform has an independent cooldown gating all its queued documents. Connection,
 timeout, request transport, and response body transport errors, HTTP 408/429, and HTTP
