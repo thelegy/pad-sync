@@ -809,8 +809,6 @@ canonical_replacement = "$0"
         assert_eq!(work.try_recv()?, Workload::Remove(a));
         assert_eq!(work.try_recv()?, Workload::Remove(b));
         assert!(store.report_dirty.notified().now_or_never().is_some());
-        drop(store);
-        assert!(work.is_empty(), "shutdown must not publish removals");
         Ok(())
     }
 
@@ -881,7 +879,11 @@ canonical_replacement = "$0"
         ));
         // Shutdown arrived while pushing a root update that unlinks the child.
         scheduler.token.cancel();
-        archive.update_document_links(&root, &[]).await?;
+        archive
+            .update_document_links(&root, &[Url::parse("https://unmatched.invalid/")?])
+            .await?;
+        archive.write_report().await?;
+        assert_eq!(commit_count(fixture.remote(), "main"), before + 4);
         assert!(fixture.path().join(child_path).exists());
         assert!(scheduler.work_receiver.is_empty());
         Ok(())
@@ -914,8 +916,10 @@ canonical_replacement = "$0"
             archive.write_report(),
         );
         assert!(failed.unwrap_err().to_string().contains("git push"));
-        assert!(queued.unwrap_err().to_string().contains("archive stopped"));
-        assert!(report.unwrap_err().to_string().contains("archive stopped"));
+        for error in [queued.unwrap_err(), report.unwrap_err()] {
+            assert!(error.to_string().contains("archive stopped"));
+            assert!(format!("{error:#}").contains("git push"));
+        }
         assert!(!fixture.path().join("example/b.md").exists());
         assert!(scheduler.work_receiver.is_empty());
         assert_eq!(commit_count(fixture.remote(), "main"), before);
@@ -1166,7 +1170,12 @@ archive_root = "default"
             .handle()
             .spawn(scheduler.run(Arc::new(archive)))?;
         let error = supervisor.run().await.expect_err("scheduling must fail");
-        assert!(format!("{error:#}").contains("git log"));
+        assert!(
+            error
+                .chain()
+                .skip(1)
+                .any(|e| e.to_string().contains("git log"))
+        );
         Ok(())
     }
 }

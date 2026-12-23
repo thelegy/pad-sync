@@ -1,7 +1,8 @@
 use crate::archive_repo::{ArchivePathCollision, ArchiveRepo, Frontmatter};
 use crate::link_store::{Graph, GraphChanges};
 use crate::platform::{FetchOutcome, Platforms};
-use anyhow::{Context, Result};
+use anyhow::{Result, bail};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::SystemTime;
@@ -10,7 +11,7 @@ use url::Url;
 
 #[derive(Debug)]
 pub struct Archive {
-    state: Mutex<Option<State>>,
+    state: Mutex<State>,
     platforms: Platforms,
     pub(crate) report_dirty: Notify,
 }
@@ -19,6 +20,7 @@ pub struct Archive {
 struct State {
     graph: Graph,
     repo: ArchiveRepo,
+    failure: Option<Cow<'static, str>>,
 }
 
 impl Archive {
@@ -35,22 +37,29 @@ impl Archive {
             Self::delete_and_publish(&platforms, &mut repo, initial).await?;
         }
         Ok(Self {
-            state: Mutex::new(Some(State { graph, repo })),
+            state: Mutex::new(State {
+                graph,
+                repo,
+                failure: None,
+            }),
             platforms,
             report_dirty: Notify::new(),
         })
     }
 
-    // Only restore the state after success. A fatal error or interrupted write
-    // must stop queued callers even before the supervisor sees the failure.
     async fn access<T>(&self, operation: impl AsyncFnOnce(&mut State) -> Result<T>) -> Result<T> {
-        let mut guard = self.state.lock().await;
-        let mut state = guard
-            .take()
-            .context("archive stopped after a previous failure")?;
-        let result = operation(&mut state).await?;
-        *guard = Some(state);
-        Ok(result)
+        let mut state = self.state.lock().await;
+        if let Some(cause) = &state.failure {
+            bail!("archive stopped after a previous failure: {cause}");
+        }
+        // Leave the archive stopped even if an in-flight write is interrupted.
+        state.failure = Some("operation interrupted".into());
+        let result = operation(&mut state).await;
+        state.failure = result
+            .as_ref()
+            .err()
+            .map(|error| format!("{error:#}").into());
+        result
     }
 
     pub(crate) async fn last_change(&self, path: &Path) -> Result<Option<SystemTime>> {
@@ -60,6 +69,9 @@ impl Archive {
 
     pub(crate) async fn write_report(&self) -> Result<()> {
         self.access(async |state| {
+            if self.platforms.shutdown.is_cancelled() {
+                return Ok(());
+            }
             let report = self.platforms.unmatched_report(&state.graph);
             state.repo.write_unmatched(report).await
         })
@@ -148,13 +160,6 @@ impl Archive {
 
     #[cfg(test)]
     pub(crate) async fn monitored(&self) -> HashMap<Url, crate::link_store::Monitoring> {
-        self.state
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .graph
-            .monitored()
-            .clone()
+        self.state.lock().await.graph.monitored().clone()
     }
 }

@@ -12,7 +12,7 @@ impl From<ErrorRecorder> for Result<()> {
 }
 impl ErrorRecorder {
     fn update_err(&self, error: Error) {
-        log::error!("Supervisor recorded error: {error}");
+        log::error!("Supervisor recorded error: {error:#}");
         let mut cell = self.0.borrow_mut();
         match &*cell {
             Some(Err(_)) => {}
@@ -67,25 +67,21 @@ impl Supervisor {
         }
         result.into()
     }
-    async fn join_next(
-        result: &ErrorRecorder,
-        tasks: &mut JoinSet<Result<()>>,
-    ) -> Option<Result<()>> {
+    async fn join_next(result: &ErrorRecorder, tasks: &mut JoinSet<Result<()>>) -> Option<()> {
         match tasks.join_next().await {
-            Some(Err(panic)) => {
-                result.update_err(anyhow!("Supervised thread paniced: {panic}"));
-                Some(Err(panic.into()))
+            Some(Err(error)) => {
+                result.update_err(Error::new(error).context("Supervised task failed"))
             }
             Some(Ok(Err(error))) => {
-                result.update_err(anyhow!("Supervised thread exited non-clean: {error}"));
-                Some(Err(error))
+                result.update_err(error.context("Supervised thread exited non-clean"))
             }
-            Some(Ok(Ok(()))) => Some(Ok(())),
+            Some(Ok(Ok(()))) => {}
             None => {
                 result.update_ok();
-                None
+                return None;
             }
         }
+        Some(())
     }
     fn spawn_task(&mut self, receiver_closed: &mut bool, task: Option<Task>) {
         match task {
