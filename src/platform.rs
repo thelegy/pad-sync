@@ -33,7 +33,7 @@ pub struct PlatformSettings {
 #[derive(Debug, Clone)]
 pub struct PlatformInfo {
     pub name: String,
-    archive_root: String,
+    pub(crate) archive_root: String,
     mapping: crate::url_mapping::Mapping,
 }
 
