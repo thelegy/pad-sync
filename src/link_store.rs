@@ -1,22 +1,24 @@
-use crate::platform::Platforms;
-use anyhow::{Result, anyhow};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::sync::Notify;
 use url::Url;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Monitoring {
+    pub depth: u32,
+    pub generation: u64,
+}
 
 /// Canonical URLs only. Each reachable URL has one shortest distance from any root.
 #[derive(Debug)]
 pub struct Graph {
     roots: HashSet<Url>,
     outgoing: HashMap<Url, HashSet<Url>>,
-    // Readers can keep a snapshot without holding the graph lock or retaining edges.
-    depths: Arc<HashMap<Url, u32>>,
+    monitored: HashMap<Url, Monitoring>,
+    generation: u64,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct GraphChanges {
-    pub added: BTreeMap<Url, u32>,
+    pub added: BTreeMap<Url, Monitoring>,
     pub removed: BTreeSet<Url>,
     pub depth_changed: BTreeMap<Url, u32>,
 }
@@ -37,18 +39,19 @@ impl Graph {
         let mut graph = Self {
             roots,
             outgoing,
-            depths: Arc::default(),
+            monitored: HashMap::new(),
+            generation: 0,
         };
         let changes = graph.recompute();
         (graph, changes)
     }
 
-    pub fn depths(&self) -> &HashMap<Url, u32> {
-        &self.depths
+    pub fn monitored(&self) -> &HashMap<Url, Monitoring> {
+        &self.monitored
     }
 
     pub fn update_document_links(&mut self, url: &Url, links: HashSet<Url>) -> GraphChanges {
-        if !self.depths.contains_key(url)
+        if !self.monitored.contains_key(url)
             || self
                 .outgoing
                 .get(url)
@@ -61,18 +64,23 @@ impl Graph {
     }
 
     fn recompute(&mut self) -> GraphChanges {
-        let mut depths = HashMap::new();
+        self.generation += 1;
+        let discovered = |depth| Monitoring {
+            depth,
+            generation: self.generation,
+        };
+        let mut monitored = HashMap::new();
         let mut queue = VecDeque::new();
         for root in &self.roots {
-            depths.insert(root.clone(), 0u32);
+            monitored.insert(root.clone(), discovered(0));
             queue.push_back(root);
         }
         while let Some(url) = queue.pop_front() {
-            let depth = depths[url].saturating_add(1);
+            let depth = monitored[url].depth.saturating_add(1);
             if let Some(links) = self.outgoing.get(url) {
                 for link in links {
-                    if !depths.contains_key(link) {
-                        depths.insert(link.clone(), depth);
+                    if !monitored.contains_key(link) {
+                        monitored.insert(link.clone(), discovered(depth));
                         queue.push_back(link);
                     }
                 }
@@ -80,90 +88,36 @@ impl Graph {
         }
 
         let mut changes = GraphChanges::default();
-        for (url, &depth) in &depths {
-            match self.depths.get(url) {
-                None => {
-                    changes.added.insert(url.clone(), depth);
+        for (url, current) in &mut monitored {
+            if let Some(previous) = self.monitored.get(url) {
+                // A depth change keeps in-flight work valid. Rediscovery does not.
+                current.generation = previous.generation;
+                if previous.depth != current.depth {
+                    changes.depth_changed.insert(url.clone(), current.depth);
                 }
-                Some(&previous) if previous != depth => {
-                    changes.depth_changed.insert(url.clone(), depth);
-                }
-                _ => {}
+            } else {
+                changes.added.insert(url.clone(), *current);
             }
         }
         // At startup the archive can contain orphans. At runtime a monitored
         // URL can disappear before its first fetch, without any outgoing entry.
-        for url in self.depths.keys().chain(self.outgoing.keys()) {
-            if !depths.contains_key(url) {
+        for url in self.monitored.keys().chain(self.outgoing.keys()) {
+            if !monitored.contains_key(url) {
                 changes.removed.insert(url.clone());
             }
         }
         for url in &changes.removed {
             self.outgoing.remove(url);
         }
-        self.depths = Arc::new(depths);
+        self.monitored = monitored;
         changes
-    }
-}
-
-/// Serialize each graph mutation and its workload messages together.
-#[derive(Debug)]
-pub struct LinkStore {
-    graph: Mutex<Graph>,
-    platforms: Arc<Platforms>,
-    pub(crate) report_dirty: Notify,
-}
-
-impl LinkStore {
-    pub(crate) fn new(
-        roots: HashSet<Url>,
-        outgoing: HashMap<Url, HashSet<Url>>,
-        platforms: Arc<Platforms>,
-    ) -> Result<Arc<Self>> {
-        let (graph, initial) = Graph::from_archive(roots, outgoing);
-        let store = Arc::new(Self {
-            graph: Mutex::new(graph),
-            platforms,
-            report_dirty: Notify::new(),
-        });
-        store
-            .platforms
-            .graph
-            .store
-            .set(Arc::downgrade(&store))
-            .map_err(|_| anyhow!("graph already initialized"))?;
-        store.platforms.publish(initial)?;
-        Ok(store)
-    }
-
-    fn lock(&self) -> Result<MutexGuard<'_, Graph>> {
-        self.graph
-            .lock()
-            .map_err(|_| anyhow!("graph lock was poisoned"))
-    }
-
-    pub fn depths(&self) -> Result<Arc<HashMap<Url, u32>>> {
-        Ok(self.lock()?.depths.clone())
-    }
-
-    pub fn depth(&self, url: &Url) -> Result<Option<u32>> {
-        Ok(self.lock()?.depths().get(url).copied())
-    }
-
-    pub fn update_document_links(&self, url: &Url, urls: &[Url]) -> Result<()> {
-        let links = self.platforms.canonical_links(url, urls);
-        let mut graph = self.lock()?;
-        let changes = graph.update_document_links(url, links);
-        if changes.membership_changed() {
-            self.report_dirty.notify_one();
-        }
-        self.platforms.publish(changes)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Result;
 
     #[test]
     fn shared_descendants_change_depth_without_leaving_the_graph() -> Result<()> {
@@ -183,7 +137,11 @@ mod tests {
             .into(),
         );
         assert_eq!(
-            initial.added,
+            initial
+                .added
+                .into_iter()
+                .map(|(url, m)| (url, m.depth))
+                .collect::<BTreeMap<_, _>>(),
             [
                 (root, 0),
                 (other.clone(), 0),
@@ -222,13 +180,14 @@ mod tests {
         );
         let removed = graph.update_document_links(&root, HashSet::new());
         assert_eq!(removed.removed, [a.clone(), b.clone(), leaf.clone()].into());
-        assert_eq!(graph.depths(), &HashMap::from([(root.clone(), 0)]));
+        assert_eq!(graph.monitored().len(), 1);
+        assert_eq!(graph.monitored()[&root].depth, 0);
         assert_eq!(
             graph.update_document_links(&b, [leaf].into()),
             GraphChanges::default()
         );
         let rediscovered = graph.update_document_links(&root, [b.clone()].into());
-        assert_eq!(rediscovered.added, [(b, 1)].into());
+        assert_eq!(rediscovered.added[&b].depth, 1);
         Ok(())
     }
 }
