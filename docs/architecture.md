@@ -15,13 +15,13 @@ Use `pad-sync serve .` to select the current directory.
 
 `app::run` creates a `Supervisor` and calls `bootstrap` before running supervised
 tasks. Bootstrap opens the archive repository, fetches and hard-resets it to upstream,
-loads roots and platform configuration, and creates the platform schedulers and
-workload router. Bootstrap canonicalizes roots and loads all archived links before
+loads roots and platform configuration, and creates the platform schedulers.
+Bootstrap canonicalizes roots and loads all archived links before
 the first traversal. Reachable URLs enter monitoring. Enabled platforms receive
 removals for unreachable archives, including disconnected cycles. Schedulers
 wait for the startup report and graph to be ready before processing these messages.
 
-The supervisor runs the router and schedulers as async tasks with a shared cancellation
+The supervisor runs schedulers and the report task with a shared cancellation
 token. Ctrl+C or cancellation requests shutdown; a task error or panic also stops the
 service and propagates failure. Shutdown allows five seconds for tasks to finish before
 aborting them. Restarting the process is the external supervisor's responsibility.
@@ -35,22 +35,21 @@ monitored while reachable. Removed documents lose their outgoing links so
 rediscovery starts from a leaf.
 
 1. `LinkStore` holds the graph lock through each update and publication.
-   After the update, `Platforms` queues additions then removals, each in URL
-   order, through an unbounded workload channel to its supervised
-   router. The router matches each URL against platform regexes and forwards it to
-   that platform's unbounded workload channel. The router skips URLs without exactly
-   one match. It warns for unmatched roots and ambiguous matches. Unmatched external
-   links, workload dispatch, and fetch jobs are logged at debug level. Successful
-   archive updates, deletions, and migrations are logged at info level after the push.
-2. Each enabled platform owns a scheduler with a deadline heap and platform cooldown.
-   Disabled platforms have no scheduler. It consumes
-   workload updates and graph-change notifications while waiting for the next eligible
-   document. Different platforms run concurrently; each scheduler fetches one document
-   at a time by directly calling its backend.
+   `Platforms` queues additions with initial depths, depth changes and removals,
+   each in URL order, directly on the matching platform's unbounded channel.
+   It skips URLs without exactly one match and warns for unmatched roots and
+   ambiguous matches. Unmatched external links, workload dispatch, and fetch jobs
+   are logged at debug level. Successful archive updates, deletions, and migrations
+   are logged at info level after the push.
+2. Each enabled platform tracks jobs by URL and orders deadlines locally. Its
+   scheduler processes updates during cooldown and applies changes queued during
+   a fetch before choosing the next job. Depth changes adjust only the affected
+   job from its last check, without reading the graph. Different platforms run
+   concurrently, each fetching one document at a time. Disabled platforms have
+   no scheduler.
 3. On a successful fetch, the scheduler parses outgoing links and calls
    `ArchiveRepo::write_document` directly. It then updates `LinkStore` directly,
-   including when the archived content was unchanged. Changes to reachability or
-   depth wake schedulers to recompute deadlines from an immutable depth snapshot.
+   including when the archived content was unchanged.
    Graph-update failures are logged; retrieval failures preserve prior links and content.
 4. Bootstrap excludes `unmatched.md` from discovery and rebuilds it from the initial graph.
    A supervised task batches membership changes for two seconds, then regenerates the
@@ -58,9 +57,10 @@ rediscovery starts from a leaf.
    Startup reconciles any updates still pending at shutdown.
 5. `ArchiveRepo` holds a shared `RwLock<GitRepo>`. Its write lock covers content
    comparison, file mutation, commit, and push, serializing writes across platforms.
-   Unchanged documents cause no mutation. Removals are handled by the owning scheduler,
-   which rechecks reachability before calling the archive deletion method under the
-   same lock. Disabled platforms and shutdown preserve archives.
+   Unchanged documents cause no mutation. A removal retires the local job even
+   if the URL has since been re-added. The scheduler rechecks reachability
+   before calling the archive deletion method under the same lock. Disabled
+   platforms and shutdown preserve archives.
 
 Fetching, graph updates, and archive writes are direct calls within each scheduler;
 there is no coordinator, fetch worker pool, result queue, or dedicated Git writer task.

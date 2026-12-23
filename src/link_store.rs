@@ -132,7 +132,7 @@ impl LinkStore {
             .store
             .set(Arc::downgrade(&store))
             .map_err(|_| anyhow!("graph already initialized"))?;
-        store.platforms.publish(initial);
+        store.platforms.publish(initial)?;
         Ok(store)
     }
 
@@ -157,8 +157,7 @@ impl LinkStore {
         if changes.membership_changed() {
             self.report_dirty.notify_one();
         }
-        self.platforms.publish(changes);
-        Ok(())
+        self.platforms.publish(changes)
     }
 }
 
