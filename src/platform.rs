@@ -658,7 +658,7 @@ mod tests {
         let explicit = r"match = '^(?P<origin>https?://example\.invalid)/(?P<pad>p/[^/?#]+)(?:/export/etherpad)?(?:[?#].*)?$'";
         let custom = r"[naming]
 regex = '^https?://[^/]+/p/(?P<pad>[^/?#]+)$'
-replacement = '${pad}.md'";
+replacement = '${pad}'";
         for (naming, path) in [("", "archive/p/Test.md"), (custom, "archive/Test.md")] {
             let short = configured_platform(&format!("domain = 'Example.invalid'\n{naming}"))?;
             let long = configured_platform(&format!("{explicit}\n{naming}"))?;

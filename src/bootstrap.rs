@@ -230,7 +230,7 @@ match = '^(?P<origin>https://example\.invalid)/(?P<pad>[^/?#]+)(?:/export/etherp
 archive_root = "pads"
 [platforms.naming]
 regex = '^https://example\.invalid/(?P<pad>[^/?#]+)$'
-replacement = 'new/${pad}.md'
+replacement = 'new/${pad}'
 "#,
         )
         .await?;

@@ -42,10 +42,6 @@ impl Mapping {
         let naming = Regex::new(naming_regex).context("invalid naming regex")?;
         validate_replacement(&selector, canonical_replacement)?;
         validate_replacement(&naming, naming_replacement)?;
-        ensure!(
-            naming_replacement.ends_with(".md"),
-            "naming replacement {naming_replacement:?} must end with a literal lowercase .md"
-        );
         Ok(Self {
             selector,
             canonical_replacement: canonical_replacement.into(),
@@ -81,7 +77,9 @@ impl Mapping {
         let rendered = rewrite(&self.naming, &self.naming_replacement, canonical.as_str())?;
         validate_relative(root)?;
         validate_relative(&rendered)?;
-        Ok(Path::new(root).join(escape_path(&rendered)))
+        let mut path = escape_path(&rendered);
+        path.push_str(".md");
+        Ok(Path::new(root).join(path))
     }
 }
 
@@ -174,7 +172,7 @@ mod tests {
         );
         let custom = Rewrite {
             regex: r"^https://pads\.invalid/p/(?P<pad>[^/?#]+)$".into(),
-            replacement: "notes/${pad}.md".into(),
+            replacement: "notes/${pad}.txt".into(),
         };
         let mapping = Mapping::new(
             SELECTOR,
@@ -184,7 +182,7 @@ mod tests {
         )?;
         assert_eq!(
             mapping.archive_path("pads", &canonical)?,
-            PathBuf::from("pads/notes/KoMa_82.test.md")
+            PathBuf::from("pads/notes/KoMa_82.test.txt.md")
         );
         assert_eq!(escape_path("Übung_a.b%:*"), "Übung_a.b%25%3A%2A");
         Ok(())
@@ -192,14 +190,6 @@ mod tests {
 
     #[test]
     fn invalid_rules_and_paths_fail() -> Result<()> {
-        for replacement in ["${pad}.txt", "${pad}.MD", "${pad}"] {
-            let naming = Rewrite {
-                regex: SELECTOR.into(),
-                replacement: replacement.into(),
-            };
-            let error = Mapping::new(SELECTOR, None, Some(&naming), defaults()).unwrap_err();
-            assert!(error.to_string().contains(".md"), "{error:#}");
-        }
         for invalid in ["$typo", "${origin}/p/${}"] {
             assert!(Mapping::new(SELECTOR, Some(invalid), None, defaults()).is_err());
         }

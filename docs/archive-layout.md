@@ -80,8 +80,10 @@ HTTP(S) URL on the same unique platform and stay unchanged on a second pass.
 Relative links resolve against the canonical pad URL, even before an alias
 is migrated or when the platform is disabled.
 
-By default Etherpad stores the canonical URL path under `archive_root` with
-`.md` appended. To drop `p/` from filenames, use these platform overrides.
+By default Etherpad uses the canonical URL path under `archive_root`.
+Custom naming rules supply the path without the Markdown extension.
+pad-sync always appends `.md` after expansion, so `A.v2` becomes `A.v2.md`.
+To drop `p/` from filenames, use these platform overrides.
 
 ```toml
 # Optional fields on the platform entry, before any nested tables:
@@ -89,13 +91,11 @@ canonical_replacement = '${origin}/${pad}'
 
 [platforms.naming]
 regex = '^https?://[^/]+/p/(?P<pad>[^/?#]+)$'
-replacement = '${pad}.md'
+replacement = '${pad}'
 ```
 
 Both rules must match the entire URL. Use `$1` or `${pad}` for captures and
-`$$` for a literal dollar. Unknown captures fail startup. Startup discovers
-only tracked `*.md` files, so every naming replacement must end in a literal
-lowercase `.md`, even on disabled platforms.
+`$$` for a literal dollar. Unknown captures fail startup.
 
 Optional scheduling overrides follow their platform entry (all durations are
 positive integer seconds):
@@ -158,10 +158,12 @@ as UTF-8 bytes. For example, `:` becomes `%3A` and a literal `%3A` becomes
 Before restarting, add the `origin` and `pad` captures to existing Etherpad
 selectors or set `canonical_replacement` explicitly.
 
-If a legacy naming rule used another extension, correct the replacement and
-use `git mv` to rename only known pad files to their new `.md` paths in a
-separate checkout. Leave unrelated files such as `A.txt` alone. Commit and
-push the configuration and renames together before restarting.
+Remove any explicit `.md` suffix from old naming rules to avoid `.md.md`.
+Startup reads only tracked `*.md` files. If it misses a parent, cleanup
+can delete reachable children. In a separate checkout, use `git mv` to append
+`.md` to known pad files that lack it, even on disabled platforms. Leave
+unrelated files such as `A.txt` alone. Commit and push the configuration
+and renames together before restarting.
 
 Startup validates tracked Markdown before migration or cleanup. It checks every
 `*.md` under an archive root and legacy pads with `url` or `source_url`

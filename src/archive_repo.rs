@@ -648,7 +648,7 @@ match = '^https?://example\.invalid/.*$'
 archive_root = "example"
 [platforms.naming]
 regex = '^https?://example\.invalid/(?P<pad>.*)$'
-replacement = '${pad}.md'
+replacement = '${pad}'
 "#,
         )
         .await?;
