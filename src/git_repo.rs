@@ -302,7 +302,7 @@ impl GitRepo {
         paths(&files)
     }
 
-    pub(crate) async fn untracked_files(&self) -> Result<Vec<PathBuf>> {
+    async fn untracked_files(&self) -> Result<Vec<PathBuf>> {
         let files = self
             .unchecked_run_git_ok("git ls-files", ["ls-files", "-z", "--others"])
             .await?;

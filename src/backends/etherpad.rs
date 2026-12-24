@@ -70,7 +70,7 @@ impl PadBackend for EtherpadBackend {
         crate::url_mapping::MappingDefaults {
             canonical_replacement: "${origin}/${pad}",
             naming_regex: r"^https?://[^/]+/(?P<pad>[^?#]+)$",
-            naming_replacement: "${pad}.md",
+            naming_replacement: "${pad}",
         }
     }
 

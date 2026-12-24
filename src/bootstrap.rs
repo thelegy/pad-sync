@@ -179,7 +179,7 @@ url = 'https://pads.invalid/p/root/export/etherpad'
         archive.commit_fixture();
         // A partial selector match must not prevent loading the valid aliases.
         let root = Frontmatter {
-            url: Url::parse("https://pads.invalid/p/root?editor=1")?,
+            url: Url::parse("https://pads.invalid/p/root/export/etherpad?editor=1")?,
             title: None,
         };
         archive
@@ -188,8 +188,8 @@ url = 'https://pads.invalid/p/root/export/etherpad'
                 root,
                 concat!(
                     "[bad](https://pads.invalid/p/bad/extra)\n",
-                    "[child](https://pads.invalid/p/child#section)\n",
-                    "[alias](https://pads.invalid/p/child/export/etherpad)\n",
+                    "[child](child#section)\n",
+                    "[alias](child/export/etherpad)\n",
                 ),
             )
             .await?;
@@ -226,23 +226,29 @@ url = 'https://pads.invalid/p/root/export/etherpad'
 [[platforms]]
 name = "pads"
 kind = "etherpad"
-match = '^(?P<origin>https://example\.invalid)/(?P<pad>[^/?#]+)(?:[?#].*)?$'
+match = '^(?P<origin>https://example\.invalid)/(?P<pad>[^/?#]+)(?:/export/etherpad)?(?:[?#].*)?$'
 archive_root = "pads"
 [platforms.naming]
 regex = '^https://example\.invalid/(?P<pad>[^/?#]+)$'
-replacement = 'new/${pad}.md'
+replacement = 'new/${pad}'
 "#,
         )
         .await?;
         fs::write(
             archive.path().join("roots.toml"),
-            "[[roots]]\nurl = 'https://example.invalid/pad'\n[[roots]]\nurl = 'https://example.invalid/other'\n",
+            "[[roots]]\nurl = 'https://example.invalid/other'\n",
         )
         .await?;
         // A legacy alias already at its configured path needs only a metadata edit.
         let in_place = archive.path().join("pads/new/other.md");
         fs::create_dir_all(in_place.parent().unwrap()).await?;
-        fs::write(&in_place, "---\nsource_url: https://example.invalid/other?edit\ntitle: Notes\nextra: keep\n---\n# Body\n\nhttps://example.invalid/other?edit\n").await?;
+        // Only this relative link keeps the moved pad reachable on the first startup.
+        let body_before = "# Body\n\nhttps://example.invalid/other/export/etherpad\n[pad](pad)\n";
+        fs::write(
+            &in_place,
+            format!("---\nsource_url: https://example.invalid/other/export/etherpad\ntitle: Notes\nextra: keep\n---\n{body_before}"),
+        )
+        .await?;
         archive.commit_fixture();
         let mut alias = sample_frontmatter()?;
         alias.url.set_fragment(Some("section"));
@@ -263,7 +269,7 @@ replacement = 'new/${pad}.md'
         );
         assert_eq!(fields["title"].as_str(), Some("Notes"));
         assert_eq!(fields["extra"].as_str(), Some("keep"));
-        assert_eq!(body, "# Body\n\nhttps://example.invalid/other?edit\n");
+        assert_eq!(body, body_before);
         assert_eq!(commit_count(archive.remote(), "main"), 5);
         archive.assert_clean_and_pushed();
         assert!(

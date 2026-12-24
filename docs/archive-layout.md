@@ -12,10 +12,9 @@ separate checkout. Startup fetches and resets to upstream, discarding tracked
 edits and unpushed commits. A failed push stops the service.
 
 If startup reports untracked files, move them aside and restart. Even ignored
-files can block startup if they conflict with upstream, are Markdown or archive
-configuration, or lie under a platform root with custom naming. New pads and
-the generated report are committed even if ignored. Use regular files and
-directories for archive paths.
+files can block startup if they conflict with upstream or are Markdown or
+archive configuration. New pads and the generated report are committed even
+if ignored. Use regular files and directories for archive paths.
 
 ## Top-Level Layout
 
@@ -78,9 +77,13 @@ Etherpad expands `${origin}/${pad}` from either selector. The default
 keeps the scheme and `p/` and drops export suffixes, queries and fragments. Roots, archived
 URLs and discovered links then share one graph node. The result must be an
 HTTP(S) URL on the same unique platform and stay unchanged on a second pass.
+Relative links resolve against the canonical pad URL, even before an alias
+is migrated or when the platform is disabled.
 
-By default Etherpad stores the canonical URL path under `archive_root` with
-`.md` appended. To drop `p/` from filenames, use these platform overrides.
+By default Etherpad uses the canonical URL path under `archive_root`.
+Custom naming rules supply the path without the Markdown extension.
+pad-sync always appends `.md` after expansion, so `A.v2` becomes `A.v2.md`.
+To drop `p/` from filenames, use these platform overrides.
 
 ```toml
 # Optional fields on the platform entry, before any nested tables:
@@ -88,12 +91,11 @@ canonical_replacement = '${origin}/${pad}'
 
 [platforms.naming]
 regex = '^https?://[^/]+/p/(?P<pad>[^/?#]+)$'
-replacement = '${pad}.md'
+replacement = '${pad}'
 ```
 
 Both rules must match the entire URL. Use `$1` or `${pad}` for captures and
-`$$` for a literal dollar. Unknown captures fail startup. The naming replacement
-supplies the extension. Startup only discovers `*.md` files.
+`$$` for a literal dollar. Unknown captures fail startup.
 
 Optional scheduling overrides follow their platform entry (all durations are
 positive integer seconds):
@@ -155,6 +157,13 @@ as UTF-8 bytes. For example, `:` becomes `%3A` and a literal `%3A` becomes
 
 Before restarting, add the `origin` and `pad` captures to existing Etherpad
 selectors or set `canonical_replacement` explicitly.
+
+Remove any explicit `.md` suffix from old naming rules to avoid `.md.md`.
+Startup reads only tracked `*.md` files. If it misses a parent, cleanup
+can delete reachable children. In a separate checkout, use `git mv` to append
+`.md` to known pad files that lack it, even on disabled platforms. Leave
+unrelated files such as `A.txt` alone. Commit and push the configuration
+and renames together before restarting.
 
 Startup validates tracked Markdown before migration or cleanup. It checks every
 `*.md` under an archive root and legacy pads with `url` or `source_url`

@@ -77,7 +77,9 @@ impl Mapping {
         let rendered = rewrite(&self.naming, &self.naming_replacement, canonical.as_str())?;
         validate_relative(root)?;
         validate_relative(&rendered)?;
-        Ok(Path::new(root).join(escape_path(&rendered)))
+        let mut path = escape_path(&rendered);
+        path.push_str(".md");
+        Ok(Path::new(root).join(path))
     }
 }
 
@@ -180,7 +182,7 @@ mod tests {
         )?;
         assert_eq!(
             mapping.archive_path("pads", &canonical)?,
-            PathBuf::from("pads/notes/KoMa_82.test.txt")
+            PathBuf::from("pads/notes/KoMa_82.test.txt.md")
         );
         assert_eq!(escape_path("Übung_a.b%:*"), "Übung_a.b%25%3A%2A");
         Ok(())
