@@ -8,7 +8,8 @@ A server that crawls different pads, builds a graph of known pads and archives t
 - Parallel execution for different platforms
 - Bounded exponential backoff per platform
 - Do not spam platforms
-- On startup the git is loaded into the graph
+- With unchanged configuration, startup must rediscover every pad written to Git under the same canonical URL and with the same outgoing links.
+- Load and link the entire archive, including supported legacy formats, before evaluating reachability or deleting anything.
 - Failure to retrieve a known document is treated as no-change
 - Failure to retrieve a new document does not cause a git update
 - A document that is no longer reachable in the graph will be deleted from the git

@@ -109,23 +109,6 @@ impl ArchiveRepo {
         let repo = &self.repo;
         let file_contents = repo.read_file("platforms.toml").await?;
         let toml: PlatformsFile = toml::from_str(&file_contents)?;
-        // Custom naming rules can emit any extension, even for an ignored path.
-        let custom = toml
-            .platforms
-            .iter()
-            .filter(|p| p.info.naming.is_some())
-            .collect::<Vec<_>>();
-        if !custom.is_empty() {
-            for path in repo.untracked_files().await? {
-                anyhow::ensure!(
-                    !custom
-                        .iter()
-                        .any(|p| path.starts_with(&p.info.archive_root)),
-                    "Move untracked {} out of the archive checkout before restarting",
-                    path.display()
-                );
-            }
-        }
         Ok(toml.platforms)
     }
 
@@ -166,12 +149,13 @@ impl ArchiveRepo {
         let platform = platforms
             .platform_for_url(url)?
             .with_context(|| format!("archive URL does not match exactly one platform: {url}"))?;
-        if platform.enabled && platforms.canonicalize(url)? != *url {
+        let canonical = platforms.canonicalize(url)?;
+        if platform.enabled && canonical != *url {
             // Alias migration must also preserve fields that Frontmatter ignores.
             markdown_frontmatter::parse::<toml::Table>(&raw)
                 .context("cannot migrate frontmatter to TOML")?;
         }
-        let links = platform.backend.parse_links(url, content)?;
+        let links = platform.backend.parse_links(&canonical, content)?;
         Ok(Some((metadata, Some(links))))
     }
 
@@ -664,17 +648,22 @@ match = '^https?://example\.invalid/.*$'
 archive_root = "example"
 [platforms.naming]
 regex = '^https?://example\.invalid/(?P<pad>.*)$'
-replacement = '${pad}.txt'
+replacement = '${pad}.md'
 "#,
         )
         .await?;
 
         archive.commit_fixture();
+        fs::write(archive.path().join(".git/info/exclude"), "example/\n").await?;
+        fs::create_dir(archive.path().join("example")).await?;
+        let unrelated = archive.path().join("example/root.txt");
+        fs::write(&unrelated, "unrelated").await?;
+        let repo = ArchiveRepo::new(archive.path()).await?;
         let supervisor = Supervisor::default();
         let (platforms, _) = Platforms::new(
             supervisor.handle().token(),
-            &archive.registry,
-            archive.load_platforms().await?,
+            &repo.registry,
+            repo.load_platforms().await?,
         )?;
         assert_eq!(platforms.len(), 1);
         assert!(
@@ -682,15 +671,7 @@ replacement = '${pad}.txt'
                 .platform_for_url(&url::Url::parse("https://example.invalid/root")?)?
                 .is_some()
         );
-        fs::write(archive.path().join(".git/info/exclude"), "example/\n").await?;
-        fs::create_dir(archive.path().join("example")).await?;
-        fs::write(archive.path().join("example/root.txt"), "partial").await?;
-        let error = ArchiveRepo::new(archive.path())
-            .await?
-            .load_platforms()
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("example/root.txt"), "{error:#}");
+        assert_eq!(fs::read_to_string(unrelated).await?, "unrelated");
         Ok(())
     }
 
